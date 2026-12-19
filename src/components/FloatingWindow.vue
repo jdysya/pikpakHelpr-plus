@@ -1,7 +1,7 @@
 <script setup>
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref } from 'vue'
 
-const props = defineProps({
+defineProps({
   show: {
     type: Boolean,
     default: true
@@ -10,104 +10,56 @@ const props = defineProps({
 
 const emit = defineEmits(['download'])
 
-const floatingWindow = ref(null)
-const isDragging = ref(false)
-const dragOffset = ref({ x: 0, y: 0 })
-const position = ref({ x: 0, y: 150 })
-const hasDragged = ref(false)
+const DRAG_THRESHOLD = 6
+const position = ref(null)
+let press = null
+let dragged = false
 
-// 拖拽功能
-const startDrag = (e) => {
-  isDragging.value = true
-  hasDragged.value = false
-  const rect = floatingWindow.value.getBoundingClientRect()
-  dragOffset.value = {
-    x: e.clientX - rect.left,
-    y: e.clientY - rect.top
-  }
-  document.addEventListener('mousemove', onDrag)
-  document.addEventListener('mouseup', stopDrag)
-  e.preventDefault()
+const startDrag = (event) => {
+  if (!event.isPrimary || event.button !== 0) return
+  const button = event.currentTarget
+  const rect = button.parentElement.getBoundingClientRect()
+  press = { id: event.pointerId, x: event.clientX, y: event.clientY, left: rect.left, top: rect.top }
+  dragged = false
+  button.setPointerCapture(event.pointerId)
 }
 
-const onDrag = (e) => {
-  if (!isDragging.value) return
-  
-  hasDragged.value = true
-  const newX = e.clientX - dragOffset.value.x
-  const newY = e.clientY - dragOffset.value.y
-  
-  // 限制在窗口范围内
-  const maxX = window.innerWidth - floatingWindow.value.offsetWidth
-  const maxY = window.innerHeight - floatingWindow.value.offsetHeight
-  
-  position.value.x = Math.max(0, Math.min(newX, maxX))
-  position.value.y = Math.max(0, Math.min(newY, maxY))
+const onDrag = (event) => {
+  if (press?.id !== event.pointerId) return
+  const dx = event.clientX - press.x
+  const dy = event.clientY - press.y
+  // 按下到松开之间的轻微抖动仍然算点击。
+  if (!dragged && Math.hypot(dx, dy) < DRAG_THRESHOLD) return
+  dragged = true
+  position.value = { '--drag-x': `${press.left + dx}px`, '--drag-y': `${press.top + dy}px` }
 }
 
-const stopDrag = () => {
-  isDragging.value = false
-  document.removeEventListener('mousemove', onDrag)
-  document.removeEventListener('mouseup', stopDrag)
+const stopDrag = (event) => {
+  if (press?.id === event.pointerId) press = null
 }
 
-// 处理下载按钮点击
-const handleDownload = (e) => {
-  e.stopPropagation()
-  e.preventDefault()
-  // 如果没有拖拽，立即触发下载
-  if (!hasDragged.value && !isDragging.value) {
-    emit('download')
-  }
+const handleDownload = (event) => {
+  if (!dragged || event.detail === 0) emit('download')
 }
-
-// 调整悬浮窗位置，确保在窗口范围内
-const adjustPosition = () => {
-  const maxX = window.innerWidth - 60 // 悬浮窗宽度约50px + 边距
-  const maxY = window.innerHeight - 60 // 悬浮窗高度约50px + 边距
-  
-  position.value.x = Math.max(0, Math.min(position.value.x, maxX))
-  position.value.y = Math.max(0, Math.min(position.value.y, maxY))
-}
-
-// 窗口大小变化处理
-const handleResize = () => {
-  adjustPosition()
-}
-
-// 初始化位置
-onMounted(() => {
-  // 设置默认位置为右中偏上
-  position.value.x = window.innerWidth - 80
-  position.value.y = 150
-  adjustPosition()
-  
-  // 监听窗口大小变化
-  window.addEventListener('resize', handleResize)
-})
-
-// 清理事件监听器
-onUnmounted(() => {
-  document.removeEventListener('mousemove', onDrag)
-  document.removeEventListener('mouseup', stopDrag)
-  window.removeEventListener('resize', handleResize)
-})
 </script>
 
 <template>
-  <div 
-    v-if="show"
-    ref="floatingWindow"
-    class="floating-window"
-    :class="{ dragging: isDragging }"
-    :style="{ left: position.x + 'px', top: position.y + 'px' }"
-  >
-    <!-- 下载按钮 -->
-    <div class="download-button" @click="handleDownload" @mousedown.stop="startDrag">
+  <div v-if="show" class="floating-window" :style="position">
+    <button
+      type="button"
+      class="download-button"
+      aria-label="查看选中项并推送到 Aria2"
+      title="查看选中项并推送到 Aria2"
+      @pointerdown.stop="startDrag"
+      @pointermove="onDrag"
+      @lostpointercapture="stopDrag"
+      @mousedown.stop.prevent
+      @click.stop="handleDownload"
+    >
       <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
         <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/>
       </svg>
-    </div>
+    </button>
   </div>
 </template>
 
@@ -116,11 +68,9 @@ onUnmounted(() => {
   position: fixed;
   z-index: 9999;
   user-select: none;
-  transition: all 0.2s ease;
-}
-
-.floating-window.dragging {
-  transition: none;
+  /* 视口临时缩小时仅限制显示位置，不覆盖默认位置或用户的拖动位置。 */
+  left: clamp(0px, var(--drag-x, calc(100vw - 80px)), 100vw - 50px);
+  top: clamp(0px, var(--drag-y, 150px), 100vh - 50px);
 }
 
 .download-button {
@@ -130,6 +80,8 @@ onUnmounted(() => {
   width: 50px;
   height: 50px;
   padding: 0;
+  border: 0;
+  touch-action: none;
   background: linear-gradient(135deg, #409eff, #66b1ff);
   border-radius: 50%;
   cursor: pointer;

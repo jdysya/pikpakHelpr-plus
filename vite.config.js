@@ -1,4 +1,5 @@
 import { defineConfig } from 'vite';
+import { version } from './package.json';
 import vue from '@vitejs/plugin-vue';
 import monkey, { cdn } from 'vite-plugin-monkey';
 
@@ -9,11 +10,13 @@ export default defineConfig({
     monkey({
       entry: 'src/main.js',
       userscript: {
+        version,
         icon: 'https://www.google.com/s2/favicons?sz=64&domain=mypikpak.com',
         namespace: 'http://tampermonkey.net/',
         match: ['https://mypikpak.com/*'],
         author: 'jdysya',
         grant: ['unsafeWindow', 'GM_xmlhttpRequest'],
+        connect: ['api-drive.mypikpak.com'],
         license: 'MIT',
         runAt: 'document-start',
         name: 'pikpak助手plus',

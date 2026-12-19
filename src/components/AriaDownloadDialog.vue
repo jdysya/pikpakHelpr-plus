@@ -47,8 +47,8 @@
                   {{ unmatchedIds.length }} 个未知
                 </span>
               </div>
-              <div v-if="totalSize > 0" class="summary-size">
-                预估大小：{{ formatBytes(totalSize) }}
+              <div v-if="totalSize > 0 || incompleteSize" class="summary-size">
+                {{ incompleteSize ? '已知大小' : '预估大小' }}：{{ incompleteSize && !totalSize ? '暂不可用' : formatBytes(totalSize) }}
               </div>
             </div>
 
@@ -58,8 +58,8 @@
               <li v-for="item in selectedFolders" :key="item.id" class="file-item folder-item">
                 <span class="icon">📁</span>
                 <span class="file-name">{{ item.name }}</span>
-                <span v-if="item._folderSize" class="file-size folder-size">{{ formatBytes(item._folderSize) }}</span>
-                <span v-else class="file-tag">文件夹</span>
+                <span v-if="item._folderSize != null" class="file-size folder-size">{{ formatBytes(item._folderSize) }}</span>
+                <span v-else class="file-tag">大小未知</span>
               </li>
               <!-- 文件 -->
               <li v-for="item in selectedFiles" :key="item.id" class="file-item">
@@ -100,7 +100,7 @@
         <div class="btn el-button el-button--secondary" @click="openConfig">
           <span class="lbl-d">配置aria2</span><span class="lbl-m">配置</span>
         </div>
-        <div v-if="hasSelection" class="btn el-button el-button--primary" @click="pushBefore" :disabled="isPushing">
+        <div v-if="hasSelection && (isSharePage() || !unmatchedIds.length)" class="btn el-button el-button--primary" @click="pushBefore" :disabled="isPushing">
           <span class="lbl-d">{{ isPushing ? '推送中...' : '推送到aria2' }}</span><span class="lbl-m">{{ isPushing ? '推送中...' : '推送' }}</span>
         </div>
         <div v-else class="btn el-button el-button--primary" @click="close">关闭</div>
@@ -111,9 +111,9 @@
 
 <script setup>
 import { ref, computed, reactive, watch, onMounted } from 'vue'
-import { unsafeWindow } from '$'
+import { addDriveFolderSizes, loadDriveSelection } from '../utils/drive.js'
 import { getDownload, pushToAria, getList, getShareCurrentFiles, fetchShareFiles, getShareFolderDetail } from '../api'
-import { isSharePage, getShareId, getSharePageData, getSelectedIds } from '../utils/index.js'
+import { isSharePage, getShareId, getSharePageData, getSelectedIds, getDriveStore } from '../utils/index.js'
 import { formatBytes } from '../utils/format.js'
 import { getAriaConfig, buildAria2Payload } from '../utils/storage.js'
 import { useAria2Connection } from '../composables/useAria2Connection.js'
@@ -121,7 +121,7 @@ import { useAria2Connection } from '../composables/useAria2Connection.js'
 const props = defineProps({ show: Boolean })
 const emits = defineEmits(['close', 'msg', 'openConfig'])
 
-// 选中状态（从 API 获取文件列表后匹配）
+// 当前弹窗的选中快照
 const selectedFiles = ref([])
 const selectedFolders = ref([])
 const unmatchedIds = ref([])
@@ -149,7 +149,7 @@ const progressPercent = computed(() => {
 const shareId = ref('')
 const passCodeToken = ref('')
 
-// 分享页文件缓存：递归获取子树后的扁平化索引（类似网盘页 dbIndex）
+// 分享页文件缓存：递归获取子树后的扁平化索引
 // 结构：Array<{ id, parent_id, name, kind, size, ... }>
 // 累积式缓存：页面不刷新就不清空，已获取的文件夹子树永久复用
 let shareFileCache = []
@@ -162,21 +162,29 @@ const hasSelection = computed(() =>
   selectedFiles.value.length > 0 || selectedFolders.value.length > 0 || unmatchedIds.value.length > 0
 )
 
+const incompleteSize = computed(() =>
+  unmatchedIds.value.length > 0 || selectedFolders.value.some(folder => folder._folderSize == null)
+)
+
 // Aria2 连接状态（composable）
 const { connectionStatus, isTestingConnection, testConnection } = useAria2Connection(emits)
 const handleTestConnection = () => testConnection()
 
+let selectionVersion = 0
 watch(
   () => props.show,
   (val) => {
+    selectionVersion++
     if (!val) return
-    loadSelection()
+    loadSelection(selectionVersion)
     setTimeout(handleTestConnection, 500)
   }
 )
 
-// 从页面 selectedIds 加载选中信息（异步：调 API 获取文件列表后匹配）
-const loadSelection = async () => {
+// 关闭或重新打开弹窗时，旧请求的结果不得覆盖新的选择。
+const loadSelection = async (version) => {
+  const cancelled = () => version !== selectionVersion
+  loading.value = false
   // 重置状态
   selectedFiles.value = []
   selectedFolders.value = []
@@ -190,34 +198,32 @@ const loadSelection = async () => {
     passCodeToken.value = data?.data?.pass_code_token || ''
   }
 
-  const ids = getSelectedIds()
+  const ids = [...getSelectedIds()]
   if (ids.length === 0) return
 
   loading.value = true
   emits('msg', `正在匹配 ${ids.length} 个选中项...`, 'info')
 
   try {
-    let apiFiles = []
-
+    let result
     if (isSharePage()) {
-      // 分享页：使用 getShareCurrentFiles API
       const res = await getShareCurrentFiles()
-      apiFiles = res.files || []
+      result = matchShareIds(ids, res.files || [])
     } else {
-      // 普通页：使用 getList API
-      let parentId = window.location.href.split('/').pop()
-      if (parentId === 'all') parentId = ''
-      const res = await getList(parentId)
-      apiFiles = res?.files || []
+      const store = getDriveStore()
+      result = await loadDriveSelection(ids, store, location.pathname, getList)
+      await addDriveFolderSizes(result, store, cancelled)
     }
-
-    // 用 API 返回的文件列表匹配 selectedIds
-    const result = matchSelectedIds(ids, apiFiles)
+    if (cancelled()) return
     selectedFiles.value = result.files
     selectedFolders.value = result.folders
     unmatchedIds.value = result.unmatched
     totalSize.value = result.totalSize
 
+    if (!isSharePage() && result.unmatched.length) {
+      emits('msg', '部分详情未匹配，请检查网盘接口权限或刷新页面后重试', 'warning')
+      return
+    }
     // 分享页：如果有文件夹，递归获取子树并重新计算大小
     if (isSharePage() && selectedFolders.value.length > 0) {
       // 筛选出尚未缓存的新文件夹，增量获取
@@ -233,6 +239,7 @@ const loadSelection = async () => {
         }
       }
 
+      if (cancelled()) return
       // 用缓存重新计算大小
       const { total, folderSizes } = calcTotalSizeFromIndex(shareFileCache, ids, selectedFiles.value)
       totalSize.value = total
@@ -246,19 +253,20 @@ const loadSelection = async () => {
       emits('msg', `已匹配 ${result.files.length} 个文件，${result.folders.length} 个文件夹`, 'success')
     }
   } catch (e) {
-    console.error('[pikpakHelpr] loadSelection failed:', e)
+    if (cancelled()) return
+    console.error('[pikpakHelpr] loadSelection failed:', e?.message)
     // API 失败时，所有 ID 作为 unmatched
     unmatchedIds.value = [...ids]
-    emits('msg', `文件信息获取失败，将尝试直接推送 ${ids.length} 个选中项`, 'warning')
+    emits('msg', '文件详情获取失败，请刷新后重试', 'warning')
   } finally {
-    loading.value = false
+    if (!cancelled()) loading.value = false
   }
 }
 
 /**
  * 根据 selectedIds 从 API 返回的文件列表中匹配详情
  */
-const matchSelectedIds = (ids, apiFiles) => {
+const matchShareIds = (ids, apiFiles) => {
   const idSet = new Set(ids)
   const matchedFiles = []
   const matchedFolders = []
@@ -275,28 +283,7 @@ const matchSelectedIds = (ids, apiFiles) => {
     }
   }
 
-  // 计算总大小
-  let size = 0
-
-  if (isSharePage()) {
-    // 分享页：优先使用 Pinia selectedFilesSize
-    const shareStore = unsafeWindow.useNuxtApp()?.$pinia?.state?.value?.share
-    size = shareStore?.selectedFilesSize || 0
-  } else {
-    // 网盘页：使用 dbIndex 递归计算文件夹大小
-    const dbIndex = getDriveDbIndex()
-    if (dbIndex) {
-      const { total: dbTotal, folderSizes } = calcTotalSizeFromIndex(dbIndex, ids, matchedFiles)
-      size = dbTotal
-      // 将文件夹大小信息附加到 folder 对象上
-      for (const folder of matchedFolders) {
-        if (folderSizes[folder.id] !== undefined) {
-          folder._folderSize = folderSizes[folder.id]
-        }
-      }
-    }
-  }
-
+  let size = getSharePageData()?.selectedFilesSize || 0
   // 兜底：累加文件 size
   if (size <= 0) {
     size = [...matchedFiles, ...matchedFolders].reduce((sum, f) => sum + (parseInt(f.size) || 0), 0)
@@ -304,19 +291,6 @@ const matchSelectedIds = (ids, apiFiles) => {
 
   const unmatched = ids.filter(id => !matchedIds.has(id))
   return { files: matchedFiles, folders: matchedFolders, totalSize: size, unmatched }
-}
-
-/**
- * 获取网盘页 Pinia fileStore.dbIndex
- */
-const getDriveDbIndex = () => {
-  try {
-    const pinia = document.getElementById('app')?.__vue_app__
-      ?.config?.globalProperties?.$pinia
-    return pinia?.state?.value?.file?.dbIndex || null
-  } catch (e) {
-    return null
-  }
 }
 
 /**
@@ -371,8 +345,7 @@ const buildShareFileCache = async (folders) => {
 }
 
 /**
- * 通用：从扁平化文件索引计算选中项的总大小
- * 适用于网盘页 dbIndex 和分享页 shareFileCache
+ * 从分享页 shareFileCache 计算选中项的总大小
  * - 普通文件直接取 size
  * - 文件夹递归查找 parent_id 子树累加
  * @returns {{ total: number, folderSizes: Record<string, number> }}
@@ -443,10 +416,10 @@ const getAllList = async () => {
     allFiles.push({ ...file, path: '' })
   })
 
-  // 未匹配到详情的 ID 也加入（作为文件尝试下载）
-  unmatchedIds.value.forEach(id => {
-    allFiles.push({ id, name: id, path: '' })
-  })
+  // 保留分享页原有的单文件回退逻辑。网盘页的未知 ID 可能是文件夹。
+  if (isSharePage()) {
+    for (const id of unmatchedIds.value) allFiles.push({ id, name: id, path: '' })
+  }
 
   // 分享页：如果有缓存，优先使用缓存数据
   if (isSharePage() && shareFileCache.length > 0 && selectedFolders.value.length > 0) {

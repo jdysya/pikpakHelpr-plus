@@ -1,4 +1,10 @@
 import { unsafeWindow } from '$'
+import { matchDriveSelection } from './drive.js'
+
+export function getDriveStore() {
+  const doc = unsafeWindow?.document || document
+  return doc.getElementById('app')?.__vue_app__?.config?.globalProperties?.$pinia?.state?.value?.file
+}
 
 // ── 页面检测工具函数 ──
 
@@ -42,10 +48,7 @@ export function getSelectedIds() {
     const shareStore = unsafeWindow.useNuxtApp()?.$pinia?.state?.value?.share
     return shareStore?.selectedIds || []
   }
-  // 普通页面
-  const pinia = document.getElementById('app')?.__vue_app__
-    ?.config?.globalProperties?.$pinia
-  return pinia?.state?.value?.file?.selectedIds || []
+  return getDriveStore()?.selectedIds || []
 }
 
 /**
@@ -91,19 +94,7 @@ export function getSelectedFileDetails() {
       return { ids, files: matchedFiles, folders: matchedFolders, totalSize, unmatched }
     }
   } else {
-    // 普通页面：从 Pinia file store 获取当前目录文件
-    const pinia = document.getElementById('app')?.__vue_app__
-      ?.config?.globalProperties?.$pinia
-    const fileStore = pinia?.state?.value?.file
-    if (fileStore) {
-      // 尝试从 curDirFiles 或 list 匹配
-      const curFiles = fileStore.curDirFiles || fileStore.list || []
-      collectFromFiles(curFiles, idSet, matchedFiles, matchedFolders, matchedIds)
-
-      const totalSize = [...matchedFiles, ...matchedFolders].reduce((sum, f) => sum + (parseInt(f.size) || 0), 0)
-      const unmatched = ids.filter(id => !matchedIds.has(id))
-      return { ids, files: matchedFiles, folders: matchedFolders, totalSize, unmatched }
-    }
+    return matchDriveSelection(ids, getDriveStore())
   }
 
   // 无法读取 Pinia 缓存，所有 ID 都是 unmatched
