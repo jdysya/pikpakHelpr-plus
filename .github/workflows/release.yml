@@ -3,50 +3,59 @@ name: Build & Release
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: pikpak-release
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: 'yarn'
+          node-version: 24
 
-      - name: Install dependencies
-        run: yarn install --frozen-lockfile
+      - name: Install locked dependencies
+        run: npx --yes yarn@1.22.22 install --frozen-lockfile --non-interactive
 
-      - name: Build
-        run: yarn build
-
-      - name: Generate changelog
+      - name: Test and build
         run: |
-          PREVIOUS_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
-          if [ -z "$PREVIOUS_TAG" ]; then
-            echo "🎉 初始发布" > release_body.md
-          else
-            echo "## 本次更新内容" > release_body.md
-            echo "" >> release_body.md
-            git log --pretty=format:"- %s" "$PREVIOUS_TAG..HEAD" --no-merges >> release_body.md
-            echo "" >> release_body.md
+          npm test
+          npm run build
+
+      - name: Verify userscript and version
+        run: |
+          file=dist/pikpakhelperplus.user.js
+          test -s "$file"
+          node --check "$file"
+          version=$(node -p "require('./package.json').version")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(awk '$1 == "//" && $2 == "@version" {print $3}' "$file")" = "$version"
+          echo "TAG=v$version" >> "$GITHUB_ENV"
+          sha256sum "$file"
+
+      - name: Publish a new version once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists. Bump package.json to publish a new version."
+            exit 0
           fi
-
-      - name: Get version
-        id: version
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ steps.version.outputs.version }}-${{ github.run_id }}
-          name: "v${{ steps.version.outputs.version }} Build #${{ github.run_number }}"
-          body_path: release_body.md
-          files: dist/pikpakhelperplus.user.js
+          notes=".github/releases/$TAG.md"
+          args=(--generate-notes)
+          if [[ -s "$notes" ]]; then args=(--notes-file "$notes"); fi
+          gh release create "$TAG" dist/pikpakhelperplus.user.js \
+            --target "$GITHUB_SHA" --title "PikPak 助手 Plus $TAG" "${args[@]}"

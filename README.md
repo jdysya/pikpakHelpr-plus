@@ -75,3 +75,9 @@
 - 服务器 `http(s)://host:port/jsonrpc`
 - 路径 aria2的下载路径 `/downloads`
 - 密钥 aria2的密钥
+
+### GitHub Release
+
+[下载最新版用户脚本](https://github.com/jdysya/pikpakHelpr-plus/releases/latest/download/pikpakhelperplus.user.js)
+
+推送到 `main` 后，GitHub Actions 会运行测试、构建脚本并校验版本。发布新版时请更新 `package.json` 的三段式版本号，可在 `.github/releases/v版本号.md` 中编写更新说明，缺省时由 GitHub 自动生成。同版本不会覆盖已有 Release。也可以在 Actions 中手动运行 Build & Release。Greasy Fork 仍需单独更新。
