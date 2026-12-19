@@ -1,48 +1,36 @@
-const ARIA_STORAGE_KEYS = {
-  host: 'ariaHost',
-  path: 'ariaPath',
-  token: 'ariaToken',
-  params: 'ariaParams'
-}
+import { GM_getValue, GM_setValue } from '$'
 
-/**
- * 从 localStorage 读取 Aria2 配置
- */
+const CONFIG_KEY = 'pikpakHelper.aria2'
+
 export function getAriaConfig() {
+  const config = typeof GM_getValue === 'function' && GM_getValue(CONFIG_KEY, null)
+  if (config && typeof config.host === 'string') return config
+  const host = localStorage.getItem('ariaHost') || ''
   return {
-    host: window.localStorage.getItem(ARIA_STORAGE_KEYS.host) || '',
-    path: window.localStorage.getItem(ARIA_STORAGE_KEYS.path) || '',
-    token: window.localStorage.getItem(ARIA_STORAGE_KEYS.token) || '',
-    params: window.localStorage.getItem(ARIA_STORAGE_KEYS.params) || ''
+    host, legacy: !!host,
+    path: localStorage.getItem('ariaPath') || '',
+    token: localStorage.getItem('ariaToken') || '',
+    params: localStorage.getItem('ariaParams') || ''
   }
 }
 
-/**
- * 将 Aria2 配置保存到 localStorage
- * @param {Object} config - { host, path, token, params }
- */
+export function validateConfig({ host, path, token, params }) {
+  let url
+  try { url = new URL(host) } catch { throw new Error('请填写完整的 RPC 地址') }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+    throw new Error('请使用 HTTP 或 HTTPS 地址，并单独填写密钥')
+  }
+  return { host: url.href, path: path.trim(), token, params: params.trim() }
+}
+
 export function saveAriaConfig(config) {
-  // 路径补齐末尾斜杠
-  if (config.path && !config.path.endsWith('/') && !config.path.endsWith('\\')) {
-    config.path += '/'
+  if (typeof GM_setValue !== 'function' || typeof GM_getValue !== 'function') {
+    throw new Error('请先更新油猴脚本，启用脚本独立存储')
   }
-
-  window.localStorage.setItem(ARIA_STORAGE_KEYS.host, config.host)
-  window.localStorage.setItem(ARIA_STORAGE_KEYS.path, config.path)
-  window.localStorage.setItem(ARIA_STORAGE_KEYS.token, config.token)
-  window.localStorage.setItem(ARIA_STORAGE_KEYS.params, config.params)
+  GM_setValue(CONFIG_KEY, validateConfig(config))
 }
 
-/**
- * 构建 Aria2 RPC 请求载荷
- * @param {string} method - RPC 方法名
- * @param {Array} params - RPC 参数
- */
 export function buildAria2Payload(method, params) {
-  return {
-    jsonrpc: '2.0',
-    method,
-    id: new Date().getTime(),
-    params
-  }
+  return { jsonrpc: '2.0', method, id: String(Date.now()) + '-' + (++serial), params }
 }
+let serial = 0

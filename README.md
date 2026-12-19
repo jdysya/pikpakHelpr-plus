@@ -1,3 +1,17 @@
+# PikPak 助手 Plus
+
+## v2.1.0
+
+- **浏览与选择**。未勾选时直接显示当前目录，已勾选时默认展示「已选」。点文件夹名称进入子目录，点复选框添加整个文件夹。切换视图保留本次选择，移除操作不改变原页面。关闭后清单重置。
+- **筛选与确认**。名称搜索仅过滤当前视图。仅视频和最小大小条件会应用到所选文件夹内的文件。点击「下一步」逐页扫描，按 ID 去重。以确认页的文件清单为准。未配置下载目录时沿用 Aria2 默认目录，指定目录时保留所选文件夹层级。
+- **进度和重试**。目录未读完时先重扫。提交后以 RPC 回执统计，已接收不代表已下载完成。只重试明确失败的项目，待核对项请先在 Aria2 中检查。提交过程中请保持标签页打开。
+
+### 本地安装与验证
+
+1. 在仓库根目录执行 `yarn test` 和 `yarn build`，用 Tampermonkey 安装或更新 `dist/pikpakhelperplus.user.js`。开发调试使用 `yarn dev` 生成的安装页。两者选择一个启用，避免重复悬浮按钮。
+2. 更新旧版时请重新安装脚本头并刷新网盘页。Vite 热更新无法修改已安装的权限。检查 `@connect api-drive.mypikpak.com` 和 `GM_getValue`、`GM_setValue`，并仅为自己使用的 Aria2 地址授权。
+3. 旧配置可继续读取。确认 RPC 地址后在设置内保存，当前脚本会把配置写入独立存储。新配置不会写回站点 localStorage，既有站点配置不会自动删除。开发版与正式版的脚本存储相互独立。
+
 ## v2.0.2
 
 - 声明 PikPak API 的跨域权限。请更新已安装的用户脚本，开发版也需要重新安装脚本头。
@@ -18,13 +32,13 @@
 
 ---
 
-## 界面
+## 旧版界面
 
 ![alt text](assets/image1.webp) 
 ![alt text](assets/image2.webp)
 
 ## 说明
-基于 [pikpakHelpr](https://github.com/xiaoziguys/pikpakHelpr) 改进的 Pikpak 增强脚本——调用官方 API 获取文件信息，支持勾选文件/文件夹一键推送到 Aria2 下载。
+基于 [pikpakHelpr](https://github.com/xiaoziguys/pikpakHelpr) 改进的 Pikpak 增强脚本——调用官方 API 获取文件信息，支持勾选文件和文件夹、确认清单后推送到 Aria2。
 
 安装地址：https://greasyfork.org/zh-CN/scripts/503530-pikpak%E5%8A%A9%E6%89%8Bplus
 
@@ -42,8 +56,7 @@
 建议配置aria2走本地代理，否则可能没有速度
 
 ### 配置
-安装后刷新在新建按钮旁边会出现一个aria2配置按钮，点击配置
+点击右侧蓝色悬浮按钮，通过弹窗右上角的「Aria2 设置」配置并测试连接。
 - 服务器 `http(s)://host:port/jsonrpc`
 - 路径 aria2的下载路径 `/downloads`
 - 密钥 aria2的密钥
-

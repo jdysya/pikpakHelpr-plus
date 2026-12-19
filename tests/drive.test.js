@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { addDriveFolderSizes, estimateFolderSize, loadDriveSelection, matchDriveSelection } from '../src/utils/drive.js'
+import { driveDeviceId, addDriveFolderSizes, estimateFolderSize, loadDriveSelection, matchDriveSelection } from '../src/utils/drive.js'
 
 const folder = Object.freeze({ id: 'a', name: 'A', kind: 'drive#folder', size: '0', user_id: 'u' })
 const file = Object.freeze({ id: 'f', name: 'F', kind: 'drive#file', size: '123' })
@@ -56,4 +56,11 @@ test('旧版索引仍可估算目录大小，累加直接选中的文件', async
   await addDriveFolderSizes(result, store)
   assert.equal(result.totalSize, 131)
   assert.equal(result.folders[0]._folderSize, 8)
+})
+
+test('设备请求头去掉前缀和后 32 位，兼容普通 ID 和空值', () => {
+  const id = 'a'.repeat(32)
+  assert.equal(driveDeviceId('abcde.' + id + 'b'.repeat(32)), id)
+  assert.equal(driveDeviceId(id), id)
+  assert.equal(driveDeviceId(null), '')
 })

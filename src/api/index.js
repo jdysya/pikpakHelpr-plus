@@ -1,60 +1,43 @@
 import { GM_xmlhttpRequest } from '$'
 import { isSharePage, getShareId, getSharePageData } from '../utils/index.js'
 
-// ── 统一 HTTP 请求层 ──
+import { driveDeviceId } from '../utils/drive.js'
+import { collectPages } from '../utils/queue.js'
 
-/**
- * 统一请求函数
- * 优先使用 GM_xmlhttpRequest（跨域），不可用时回退到 fetch
- */
-function request(url, options = {}) {
-  const { method = 'GET', data = null, headers = {}, responseType = 'json' } = options
-
+// 对列表请求与 RPC 都校验 HTTP 状态，禁止把错误 JSON 当作空文件夹。
+async function request(url, { method = 'GET', data, headers = {} } = {}) {
+  const body = data ? JSON.stringify(data) : undefined
+  if (body) headers = { 'Content-Type': 'application/json', ...headers }
+  const timeout = 30000
+  let status, response
   if (typeof GM_xmlhttpRequest === 'function') {
-    return gmRequest(url, { method, data, headers, responseType })
-  }
-  return fetchRequest(url, { method, data, headers })
-}
-
-function gmRequest(url, { method, data, headers, responseType }) {
-  return new Promise((resolve, reject) => {
-    GM_xmlhttpRequest({
-      method,
-      url,
-      headers,
-      data: data ? JSON.stringify(data) : undefined,
-      responseType,
-      onload: (res) => {
-        if (responseType === 'blob') return resolve(res)
-        if (res.response || res.responseText) {
-          resolve(res.response || res.responseText)
-        } else {
-          reject(res)
-        }
-      },
-      onerror: reject
+    const result = await new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method, url, headers, data: body, timeout, responseType: 'json',
+        onload: resolve,
+        ontimeout: () => reject(new Error('请求超时')),
+        onabort: () => reject(new Error('请求已取消')),
+        onerror: () => reject(new Error(method === 'GET'
+          ? '请求失败。请检查网络，更新油猴脚本并确认允许访问 api-drive.mypikpak.com。'
+          : 'RPC 请求失败，请检查网络和脚本授权'))
+      })
     })
-  })
-}
-
-async function fetchRequest(url, { method, data, headers }) {
-  const fetchHeaders = { 'Content-Type': 'application/json', ...headers }
-  const opts = {
-    method,
-    mode: 'cors',
-    cache: 'no-cache',
-    credentials: 'same-origin',
-    headers: fetchHeaders,
-    redirect: 'follow',
-    referrerPolicy: 'no-referrer'
+    status = result.status
+    response = result.response ?? result.responseText
+  } else {
+    const result = await fetch(url, { method, headers, body, cache: 'no-store', signal: AbortSignal.timeout(timeout) })
+    status = result.status
+    response = await result.text()
   }
-
-  if (method !== 'GET' && data) {
-    opts.body = JSON.stringify(data)
+  if (!(status >= 200 && status < 300)) throw new Error('请求失败 HTTP ' + status)
+  if (typeof response === 'string') {
+    try { response = JSON.parse(response) } catch { throw new Error('服务返回了无效数据') }
   }
-
-  const response = await fetch(url, opts)
-  return response.json()
+  if (!response || typeof response !== 'object') throw new Error('服务未返回数据')
+  if (method === 'GET' && (response.error || response.error_description)) {
+    throw new Error('网盘请求失败，请检查登录状态和访问权限')
+  }
+  return response
 }
 
 // ── 请求头构造 ──
@@ -70,25 +53,25 @@ function getHeader() {
     if (!key) continue
 
     if (key.startsWith('credentials')) {
-      const tokenData = JSON.parse(storage.getItem(key) || '{}')
-      token = tokenData.token_type + ' ' + tokenData.access_token
+      let tokenData
+      try { tokenData = JSON.parse(storage.getItem(key) || '{}') } catch { continue }
+      if (!tokenData) continue
+      if (tokenData.access_token) token = (tokenData.token_type || 'Bearer') + ' ' + tokenData.access_token
       continue
     }
 
     if (key.startsWith('captcha')) {
-      const tokenData = JSON.parse(storage.getItem(key) || '{}')
+      let tokenData
+      try { tokenData = JSON.parse(storage.getItem(key) || '{}') } catch { continue }
+      if (!tokenData) continue
+      if (!tokenData.captcha_token) continue
       captcha = tokenData.captcha_token
       const match = key.match(/captcha_(.+)/)
       clientId = (match && match[1]) || ''
     }
   }
 
-  // 处理 deviceid 格式：prefix.suffix(最多32字符)
-  const deviceId = storage.getItem('deviceid') || ''
-  const parts = deviceId.split('.')
-  const xDeviceId = parts.length >= 2
-    ? `${parts[0]}.${parts[parts.length - 1].substring(0, 32)}`
-    : deviceId
+  const xDeviceId = driveDeviceId(storage.getItem('deviceid'))
 
   const headers = {
     Authorization: token,
@@ -107,17 +90,32 @@ function getHeader() {
 
 // ── 文件列表 API ──
 
-export async function getList(parentId) {
-  const url = parentId === 'recent'
-    ? 'https://api-drive.mypikpak.com/drive/v1/events?thumbnail_size=SIZE_MEDIUM&limit=100'
-    : `https://api-drive.mypikpak.com/drive/v1/files?thumbnail_size=SIZE_MEDIUM&limit=500&parent_id=${parentId}&with_audit=true&filters=%7B%22phase%22%3A%7B%22eq%22%3A%22PHASE_TYPE_COMPLETE%22%7D%2C%22trashed%22%3A%7B%22eq%22%3Afalse%7D%7D`
+async function readDirectory(url, cancelled, recent = false) {
+  const files = await collectPages(async token => {
+    const page = new URL(url)
+    if (token) page.searchParams.set('page_token', token)
+    const data = await request(page.href, { headers: getHeader() })
+    if (!recent) return data
+    if (!Array.isArray(data.events)) throw new Error('最近保存列表不可用')
+    return {
+      next_page_token: data.next_page_token,
+      files: data.events.map(event => event.reference_resource).filter(Boolean)
+    }
+  }, cancelled)
+  return { files }
+}
 
-  const result = await request(url, { headers: getHeader() })
-
-  if (parentId === 'recent') {
-    return { files: (result.events || []).map(event => event.reference_resource).filter(Boolean) }
+export function getList(parentId, cancelled) {
+  const recent = parentId === 'recent'
+  const url = new URL('https://api-drive.mypikpak.com/drive/v1/' + (recent ? 'events' : 'files'))
+  url.searchParams.set('thumbnail_size', 'SIZE_MEDIUM')
+  url.searchParams.set('limit', recent ? '100' : '500')
+  if (!recent) {
+    url.searchParams.set('parent_id', parentId || '')
+    url.searchParams.set('with_audit', 'true')
+    url.searchParams.set('filters', JSON.stringify({ phase: { eq: 'PHASE_TYPE_COMPLETE' }, trashed: { eq: false } }))
   }
-  return result
+  return readDirectory(url, cancelled, recent)
 }
 
 // ── 下载链接 API ──
@@ -132,7 +130,7 @@ export async function getDownload(id) {
     const passCodeToken = data?.data?.pass_code_token || ''
     if (!passCodeToken) throw new Error('无法获取下载链接：缺少 pass_code_token')
 
-    const url = `https://api-drive.mypikpak.com/drive/v1/share/file_info?share_id=${shareId}&file_id=${id}&pass_code_token=${encodeURIComponent(passCodeToken)}`
+    const url = `https://api-drive.mypikpak.com/drive/v1/share/file_info?share_id=${shareId}&file_id=${encodeURIComponent(id)}&pass_code_token=${encodeURIComponent(passCodeToken)}`
     const headers = getHeader()
 
     try {
@@ -154,7 +152,7 @@ export async function getDownload(id) {
   }
 
   // 普通页面
-  return request(`https://api-drive.mypikpak.com/drive/v1/files/${id}?`, { headers: getHeader() })
+  return request(`https://api-drive.mypikpak.com/drive/v1/files/${encodeURIComponent(id)}?`, { headers: getHeader() })
 }
 
 // ── Aria2 RPC 推送 ──
@@ -166,6 +164,7 @@ export function pushToAria(url, data) {
 // ── 分享页：fetch 拦截器追踪 parent_id ──
 
 let shareObserverInstalled = false
+let currentShareId
 let currentShareParentId = undefined // undefined=未初始化, null=根目录, string=文件夹ID
 
 export function installShareObserver() {
@@ -182,6 +181,7 @@ export function installShareObserver() {
       try {
         const urlObj = new URL(url, location.origin)
         const parentId = urlObj.searchParams.get('parent_id') || null
+        currentShareId = urlObj.searchParams.get('share_id')
         if (currentShareParentId !== parentId) {
           console.log('[pikpakHelpr] intercepted share/detail, parent_id:', parentId)
           currentShareParentId = parentId
@@ -221,71 +221,24 @@ function initShareParentIdFromPinia() {
 
 // ── 分享页 API ──
 
-export async function fetchShareFiles(shareId, parentId, passCodeToken) {
-  let url = `https://api-drive.mypikpak.com/drive/v1/share/detail?share_id=${shareId}&limit=100&thumbnail_size=SIZE_LARGE&order=6&folders_first=true`
-  if (parentId) url += `&parent_id=${parentId}`
-  if (passCodeToken) url += `&pass_code_token=${encodeURIComponent(passCodeToken)}`
-
-  return request(url, { headers: getHeader() })
+export function fetchShareFiles(shareId, parentId, passCodeToken, cancelled) {
+  const url = new URL('https://api-drive.mypikpak.com/drive/v1/share/detail')
+  url.search = new URLSearchParams({
+    share_id: shareId, limit: '100', thumbnail_size: 'SIZE_LARGE', order: '6', folders_first: 'true'
+  })
+  if (parentId) url.searchParams.set('parent_id', parentId)
+  if (passCodeToken) url.searchParams.set('pass_code_token', passCodeToken)
+  return readDirectory(url, cancelled)
 }
 
-/**
- * 获取分享页当前目录的文件列表
- * 策略：拦截器追踪 parent_id → API 获取 → Pinia store 兜底
- */
-export async function getShareCurrentFiles() {
-  const data = getSharePageData()
-  if (!data) {
-    console.warn('[pikpakHelpr] getShareCurrentFiles: no share data')
-    return { files: [], error: 'no_share_data', message: '无法读取 Pinia store 数据，页面可能未完全加载' }
+export function getShareParentId() {
+  if (location.pathname.split('/').filter(Boolean).length <= 2) return null
+  if (currentShareId !== getShareId()) {
+    currentShareId = getShareId()
+    currentShareParentId = undefined
   }
-
-  if (!shareObserverInstalled) installShareObserver()
-
-  const shareId = getShareId()
-  const passCodeToken = data?.data?.pass_code_token || ''
-
-  if (!passCodeToken) {
-    return { files: [], error: 'no_pass_code_token', message: '缺少 pass_code_token，可能需要输入提取码' }
-  }
-
-  // parent_id 未初始化 → 从 Pinia store 获取
-  if (currentShareParentId === undefined) {
-    initShareParentIdFromPinia()
-  }
-
-  let apiError = null
-
-  // parent_id 已确定 → 直接调 API
-  if (currentShareParentId !== undefined) {
-    try {
-      const res = await fetchShareFiles(shareId, currentShareParentId, passCodeToken)
-      if (res?.files?.length > 0) return { files: res.files }
-    } catch (e) {
-      console.error('[pikpakHelpr] getShareCurrentFiles API failed:', e)
-      apiError = e
-    }
-  }
-
-  // 兜底：从 Pinia store 获取
-  const curDir = data.curDirFiles
-  const fallbackFiles = Array.isArray(curDir) ? curDir : (curDir?.files || data.data?.files || [])
-  if (fallbackFiles.length > 0) return { files: fallbackFiles }
-
-  // 所有策略都未获取到文件，返回诊断信息
-  if (apiError) {
-    return { files: [], error: 'api_failed', message: `API 请求失败: ${apiError.message || '网络错误'}` }
-  }
-  if (currentShareParentId === undefined) {
-    return { files: [], error: 'no_parent_id', message: '无法确定当前文件夹 ID，请刷新页面后重试' }
-  }
-  return { files: [], error: 'empty_result', message: '文件夹为空或数据未同步' }
-}
-
-export function getShareFolderDetail(folderId) {
-  const data = getSharePageData()
-  if (!data?.detail) return null
-  return data.detail[folderId] || null
+  if (currentShareParentId == null) initShareParentIdFromPinia()
+  return currentShareParentId
 }
 
 export function restoreToDrive(shareId, fileIds, passCodeToken) {

@@ -18,6 +18,7 @@ export function getShareId() {
 
 export function getSharePageData() {
   try {
+    if (typeof unsafeWindow?.useNuxtApp !== 'function') return null
     const nuxt = unsafeWindow.useNuxtApp()
     if (nuxt?.$pinia?.state) {
       const state = nuxt.$pinia.state.value
@@ -35,7 +36,7 @@ export function getSharePageData() {
  * 分享页 /s/:shareId 或网盘页 /drive/*
  */
 export function isPluginPage() {
-  return isSharePage() || location.pathname.startsWith('/drive')
+  return isSharePage() || /^\/drive\/(all|recent)(?:\/|$)/.test(location.pathname)
 }
 
 /**
@@ -45,7 +46,7 @@ export function isPluginPage() {
  */
 export function getSelectedIds() {
   if (isSharePage()) {
-    const shareStore = unsafeWindow.useNuxtApp()?.$pinia?.state?.value?.share
+    const shareStore = getSharePageData()
     return shareStore?.selectedIds || []
   }
   return getDriveStore()?.selectedIds || []
@@ -70,7 +71,7 @@ export function getSelectedFileDetails() {
   const matchedIds = new Set()
 
   if (isSharePage()) {
-    const shareStore = unsafeWindow.useNuxtApp()?.$pinia?.state?.value?.share
+    const shareStore = getSharePageData()
     if (shareStore) {
       // 从 curDirFiles 匹配
       const curDir = shareStore.curDirFiles

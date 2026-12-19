@@ -1,3 +1,8 @@
+// 网页存储的是带前缀的设备串，接口只取最后一段的前 32 位。
+export function driveDeviceId(value) {
+  return (value || '').split('.').pop().slice(0, 32)
+}
+
 // dbFiles 只包含当前目录。按选中 ID 从本地缓存取详情，缺失时才请求列表。
 export function matchDriveSelection(ids, store, extra = []) {
   const missing = new Set(ids)

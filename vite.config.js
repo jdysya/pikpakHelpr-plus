@@ -15,7 +15,7 @@ export default defineConfig({
         namespace: 'http://tampermonkey.net/',
         match: ['https://mypikpak.com/*'],
         author: 'jdysya',
-        grant: ['unsafeWindow', 'GM_xmlhttpRequest'],
+        grant: ['unsafeWindow', 'GM_xmlhttpRequest', 'GM_getValue', 'GM_setValue'],
         connect: ['api-drive.mypikpak.com'],
         license: 'MIT',
         runAt: 'document-start',

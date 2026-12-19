@@ -1,38 +1,29 @@
 <script setup>
-import { ref } from "vue"
-import AriaDownloadDialog from "./components/AriaDownloadDialog.vue"
-import AriaConfigDialog from "./components/AriaConfigDialog.vue"
-import Aria2Toast from './components/Aria2Toast.vue'
+import { onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import AriaDownloadDialog from './components/AriaDownloadDialog.vue'
 import FloatingWindow from './components/FloatingWindow.vue'
-import { isPluginPage } from './utils/index.js'
+import { createSource } from './api/source.js'
+import { getSelectedIds, isPluginPage } from './utils/index.js'
+import { useAria2Connection } from './composables/useAria2Connection.js'
 
-const downloadShow = ref(false)
-const configShow = ref(false)
-const tip = ref('')
-const toastRef = ref(null)
-const showPlugin = ref(isPluginPage())
-
-const showToast = (val, type = 'info') => {
-  tip.value = val
-  toastRef.value.open(type)
+const source = shallowRef(null)
+const service = useAria2Connection()
+const visible = ref(isPluginPage())
+const count = ref(0)
+let timer
+// 页面与用户脚本可能使用不同的 Vue 运行时，不能用 computed 跟踪站点 Pinia。
+function sync() {
+  visible.value = isPluginPage()
+  if (!source.value && visible.value && !document.hidden) count.value = getSelectedIds().length
 }
+onMounted(() => {
+  sync()
+  timer = setInterval(sync, 600)
+})
+onUnmounted(() => clearInterval(timer))
 </script>
 
 <template>
-  <FloatingWindow
-      v-if="showPlugin"
-      @download="downloadShow = true"
-    />
-  <AriaDownloadDialog
-      :show="downloadShow"
-      @close="downloadShow = false"
-      @openConfig="configShow = true"
-      @msg="showToast"
-    />
-  <AriaConfigDialog
-      :show="configShow"
-      @close="configShow = false"
-      @msg="showToast"
-    />
-  <Aria2Toast ref="toastRef">{{ tip }}</Aria2Toast>
+  <FloatingWindow v-if="visible" :count="count" @download="source = createSource()"/>
+  <AriaDownloadDialog v-if="source" :source="source" :service="service" @close="source = null"/>
 </template>

@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 
 defineProps({
+  count: { type: Number, default: 0 },
   show: {
     type: Boolean,
     default: true
@@ -48,8 +49,8 @@ const handleDownload = (event) => {
     <button
       type="button"
       class="download-button"
-      aria-label="查看选中项并推送到 Aria2"
-      title="查看选中项并推送到 Aria2"
+      :aria-label="count ? '查看已选 ' + count + ' 项' : '浏览当前目录并推送到 Aria2'"
+      :title="count ? '查看已选 ' + count + ' 项' : '浏览当前目录并推送到 Aria2'"
       @pointerdown.stop="startDrag"
       @pointermove="onDrag"
       @lostpointercapture="stopDrag"
@@ -59,6 +60,7 @@ const handleDownload = (event) => {
       <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
         <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/>
       </svg>
+      <span v-if="count" class="pp-count">{{ count > 99 ? '99+' : count }}</span>
     </button>
   </div>
 </template>
@@ -82,14 +84,27 @@ const handleDownload = (event) => {
   padding: 0;
   border: 0;
   touch-action: none;
-  background: linear-gradient(135deg, #409eff, #66b1ff);
+  position: relative;
+  background: #1964ed;
   border-radius: 50%;
   cursor: pointer;
   box-shadow: 0 4px 12px rgba(64, 158, 255, 0.3);
   color: white;
-  transition: all 0.3s ease;
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
 }
 
+.pp-count {
+  position: absolute;
+  right: -2px;
+  top: -4px;
+  min-width: 18px;
+  padding: 1px 4px;
+  background: white;
+  color: #1557d3;
+  font: 650 12px/16px system-ui;
+  border-radius: 12px;
+  box-shadow: 0 1px 5px #153a7440;
+}
 .download-button:hover {
   transform: scale(1.05);
   box-shadow: 0 6px 16px rgba(64, 158, 255, 0.4);
