@@ -134,3 +134,65 @@ dialog.pp-helper {
   .pp-helper[open] { overflow:auto; }
   .pp-helper .pp-scroll { min-height:90px; }
 }
+/* 推送历史 */
+.pp-helper .pp-history {
+  display:flex; flex:none; align-items:center; gap:5px; padding:0 24px 12px;
+  overflow-x:auto; color:var(--pp-muted); font-size:12px;
+}
+.pp-helper .pp-history button { padding:5px 9px; border-radius:7px; font-variant-numeric:tabular-nums; }
+.pp-helper .pp-history button:hover { background:#f3f6fc; }
+.pp-helper .pp-history [aria-pressed=true] { background:#e9f1ff; color:#155acf; font-weight:600; }
+.pp-helper .pp-history .pp-sync { margin-left:auto; color:var(--pp-blue); }
+.pp-helper .pp-new,.pp-helper .pp-badge { flex:none; font-size:12px; font-variant-numeric:tabular-nums; color:#687991; }
+.pp-helper .pp-badge { background:#eff3f8; border-radius:7px; padding:4px 8px; font-weight:500; }
+.pp-helper .pp-badge:hover { box-shadow:inset 0 0 0 1px currentColor; }
+.pp-helper .pp-badge span { padding-left:6px; border-left:1px solid #8997a958; font-size:11px; }
+.pp-helper .pp-badge:is([data-state=complete],[data-state=history]) { background:#e7f8ef; color:#137451; }
+.pp-helper .pp-badge:is([data-state=active],[data-state=accepted]) { background:#e7f0ff; color:#175cc6; }
+.pp-helper .pp-badge:is([data-state=possible],[data-state=uncertain],[data-state=paused],[data-state=partial],[data-state=waiting]) { background:#fff3dd; color:#935509; }
+.pp-helper .pp-badge:is([data-state=error],[data-state=removed]) { background:#ffebe6; color:#b83623; }
+.pp-helper .pp-size { flex:none; text-align:right; min-width:78px; }
+.pp-helper .pp-detail { display:flex; flex-direction:column; gap:12px; padding:24px; word-break:break-word; }
+.pp-helper .pp-match { display:grid; gap:6px; padding:14px; background:#f5f8fc; border-radius:10px; }
+.pp-helper .pp-match .pp-link { justify-self:start; }
+.pp-helper .pp-skipped .pp-name { color:var(--pp-muted); }
+.pp-helper .pp-review { flex-wrap:wrap; padding-block:9px; }
+.pp-helper .pp-note { overflow-wrap:anywhere; }
+@media(max-width:620px) {
+  .pp-helper .pp-history { padding:0 14px 8px; gap:2px; }
+  .pp-helper .pp-history button { padding:5px 7px; }
+  .pp-helper .pp-row { flex-wrap:wrap; gap:4px 8px; padding-block:7px; }
+  .pp-helper .pp-row .pp-name { min-width:35%; }
+  .pp-helper .pp-row .pp-size { min-width:0; font-size:12px; margin-left:auto; }
+  .pp-helper .pp-badge { padding:3px 6px; }
+}
+
+/* 原生页只挂状态文字，不插入子节点，不影响文件名、框选、拖动或菜单。 */
+#app li.row [data-pp-aria]::after {
+  content: attr(data-pp-aria);
+  pointer-events: none;
+  user-select: none;
+  display: inline-block;
+  flex: none;
+  align-self: center;
+  margin-left: 8px;
+  border-radius: 6px;
+  padding: 0 7px;
+  font: 600 11px/20px system-ui, "PingFang SC", sans-serif;
+  white-space: nowrap;
+  color: #1755af;
+  background: #e7f0ff;
+}
+#app li.row [data-pp-aria="已完成"]::after,
+#app li.row [data-pp-aria="曾推送"]::after { color: #11674c; background: #dcf7eb; }
+#app li.row [data-pp-aria="待核对"]::after { color: #8b5005; background: #fff0d2; }
+#app li.row [data-pp-aria="下载失败"]::after,
+#app li.row [data-pp-aria="已取消"]::after { color: #aa321e; background: #ffe9e5; }
+#app li.grid.row .thumbnail-wrap[data-pp-aria]::after {
+  position: absolute;
+  z-index: 2;
+  left: 7px;
+  bottom: 7px;
+  margin: 0;
+  box-shadow: 0 1px 4px #13254329;
+}

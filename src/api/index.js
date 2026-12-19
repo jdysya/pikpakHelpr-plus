@@ -133,22 +133,17 @@ export async function getDownload(id) {
     const url = `https://api-drive.mypikpak.com/drive/v1/share/file_info?share_id=${shareId}&file_id=${encodeURIComponent(id)}&pass_code_token=${encodeURIComponent(passCodeToken)}`
     const headers = getHeader()
 
-    try {
-      const res = await request(url, { headers })
-      const fileInfo = res.file_info
-      if (!fileInfo) throw new Error('无法获取下载链接：file_info 为空')
+    const res = await request(url, { headers })
+    const fileInfo = res.file_info
+    if (!fileInfo) throw new Error('无法获取下载链接：file_info 为空')
 
-      // web_content_link 为空时使用 medias[0].link.url 兜底
-      if (!fileInfo.web_content_link && fileInfo.medias?.length > 0) {
-        fileInfo.web_content_link = fileInfo.medias[0].link.url
-      }
-      if (!fileInfo.web_content_link) throw new Error('无法获取下载链接：web_content_link 为空')
-
-      return fileInfo
-    } catch (error) {
-      console.error('[pikpakHelpr] 获取分享文件下载链接失败:', error)
-      throw error
+    // web_content_link 为空时使用 medias[0].link.url 兜底
+    if (!fileInfo.web_content_link && fileInfo.medias?.length > 0) {
+      fileInfo.web_content_link = fileInfo.medias[0].link.url
     }
+    if (!fileInfo.web_content_link) throw new Error('无法获取下载链接：web_content_link 为空')
+
+    return fileInfo
   }
 
   // 普通页面
@@ -183,7 +178,6 @@ export function installShareObserver() {
         const parentId = urlObj.searchParams.get('parent_id') || null
         currentShareId = urlObj.searchParams.get('share_id')
         if (currentShareParentId !== parentId) {
-          console.log('[pikpakHelpr] intercepted share/detail, parent_id:', parentId)
           currentShareParentId = parentId
         }
       } catch (e) { /* ignore parse errors */ }

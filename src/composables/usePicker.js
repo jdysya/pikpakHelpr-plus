@@ -1,7 +1,7 @@
 import { computed, ref, reactive, shallowRef, onUnmounted } from 'vue'
 import { isFolder, matches } from '../utils/queue.js'
 
-export function usePicker(source) {
+export function usePicker(source, include) {
   const selected = reactive(new Map(source.selected.map(id => [id, { id, name: '未匹配的项目', missing: true }])))
   const view = ref(selected.size ? 'selected' : 'directory')
   const trail = ref([source.root])
@@ -18,7 +18,7 @@ export function usePicker(source) {
   const sizeOf = row => isFolder(row) ? sizes.get(row.id) : row.size
   const known = computed(() => chosen.value.reduce((n, row) => n + (Number(sizeOf(row)) || 0), 0))
   const incomplete = computed(() => chosen.value.some(row => sizeOf(row) == null))
-  const visible = computed(() => {
+  const filtered = computed(() => {
     const text = query.value.trim().toLowerCase()
     const list = view.value === 'selected' ? chosen.value : rows.value
     const found = list.filter(row => row.missing || (row.name.toLowerCase().includes(text) &&
@@ -28,6 +28,7 @@ export function usePicker(source) {
     if (sort.value === 'date') found.sort((a,b) => (b.modified_time || '').localeCompare(a.modified_time || ''))
     return found
   })
+  const visible = computed(() => filtered.value.filter(include))
   const checked = computed(() => visible.value.filter(row => selected.has(row.id)).length)
   const all = computed(() => visible.value.length > 0 && checked.value === visible.value.length)
   let version = 0
@@ -107,6 +108,6 @@ export function usePicker(source) {
   }
   onUnmounted(() => { disposed = true })
   load()
-  return { view, rows, visible, loading, error, selected, chosen, missing, query, sort, filter,
+  return { view, rows, filtered, visible, loading, error, selected, chosen, missing, query, sort, filter,
     known, incomplete, sizeOf, trail, all, checked, toggle, toggleAll, switchView, navigate, retryRoot, load }
 }

@@ -34,3 +34,19 @@ export function buildAria2Payload(method, params) {
   return { jsonrpc: '2.0', method, id: String(Date.now()) + '-' + (++serial), params }
 }
 let serial = 0
+
+// 旧安装头没有独立存储权限时只在当前页面保留记录，不把文件名和落盘目录写入网盘站点。
+const sessionHistory = new Map()
+export const canPersist = typeof GM_getValue === 'function' && typeof GM_setValue === 'function'
+export function readHistory(key) {
+  if (!key) return new Map()
+  const rows = canPersist ? GM_getValue(key, []) : sessionHistory.get(key) || []
+  if (!Array.isArray(rows)) throw new Error('记录格式错误')
+  return new Map(rows.filter(r => r?.id).map(r => [r.id, r]))
+}
+export function saveHistory(key, records) {
+  if (!key) return
+  const rows = JSON.parse(JSON.stringify([...records.values()]))
+  if (canPersist) GM_setValue(key, rows)
+  else sessionHistory.set(key, rows)
+}

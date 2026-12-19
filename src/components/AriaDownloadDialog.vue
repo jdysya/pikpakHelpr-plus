@@ -3,25 +3,41 @@ import { computed, onMounted, onUnmounted, ref, watch, nextTick } from 'vue'
 import { usePicker } from '../composables/usePicker.js'
 import { formatBytes } from '../utils/format.js'
 import { isFolder, isVideo, scanSelection, submitBatch } from '../utils/queue.js'
+import { useHistory } from '../composables/useHistory.js'
+import { splitPlan, needsCheck } from '../utils/history.js'
+import HistoryBadge from './HistoryBadge.vue'
 import Icon from './Icon.vue'
 import AriaConfigDialog from './AriaConfigDialog.vue'
 
 const props = defineProps({ source: Object, service: Object })
 const emit = defineEmits(['close'])
 const { source, service } = props
-const { view, rows, visible, loading, error, selected, chosen, missing, query, sort, filter,
-  known, incomplete, sizeOf, trail, all, checked, toggle, toggleAll, switchView, navigate, retryRoot, load } = usePicker(source)
+const tab = ref('all')
+const includeSent = ref(false)
+const inspected = ref(null)
+const { view, rows, filtered, visible, loading, error, selected, chosen, missing, query, sort, filter,
+  known, incomplete, sizeOf, trail, all, checked, toggle, toggleAll, switchView, navigate, retryRoot, load } = usePicker(source, row => tab.value === 'all' || category(row) === tab.value)
 const modal = ref()
 const list = ref()
 const stage = ref('pick')
 const settings = ref(false)
 const config = ref(service.config())
+const { status, category, remember, sync, syncing, syncTime, offline, storageNote, mark, allow, send, key } =
+  useHistory(source, service, config, stage, rows, chosen, trail)
+const counters = computed(() => {
+  const counts = { all: filtered.value.length, new: 0, failed: 0, partial: 0, sent: 0, check: 0, folder: 0 }
+  for (const row of filtered.value) counts[category(row)]++
+  return counts
+})
+const groups = { all: '全部', new: '未推送', sent: '已推送', partial: '部分推送', failed: '失败或取消', check: '待核对', folder: '待核对目录' }
+const details = computed(() => inspected.value && status(inspected.value))
 const connection = ref('')
 const notice = ref('')
 const progress = ref({})
 const plan = ref({ items: [], failed: [], skipped: 0 })
 const result = ref({ accepted: 0, failed: [], uncertain: [] })
-const total = computed(() => plan.value.items.reduce((sum, row) => sum + (Number(row.size) || 0), 0))
+const batchPlan = computed(() => splitPlan(plan.value.items, status, includeSent.value))
+const total = computed(() => batchPlan.value.send.reduce((sum, row) => sum + (Number(row.size) || 0), 0))
 const hasFilter = computed(() => filter.video || filter.min > 0)
 const estimateLabel = computed(() => {
   if (!selected.size) return ''
@@ -48,12 +64,14 @@ async function check() {
   }
 }
 function saved(value) {
+  if (stage.value !== 'pick') back()
   config.value = value
   settings.value = false
   notice.value = ''
   check()
 }
 function dismiss() {
+  if (inspected.value) { inspected.value = null; return }
   if (settings.value) { settings.value = false; return }
   if (stage.value === 'sending') { notice.value = '正在等待 Aria2 回执，请稍候'; return }
   if (stage.value === 'scan') { back(); return }
@@ -63,7 +81,31 @@ function dismiss() {
 function back() {
   generation++
   stage.value = 'pick'
+  includeSent.value = false
   notice.value = ''
+}
+async function inspect(row) {
+  if (!isFolder(row)) { inspected.value = row; return }
+  const run = ++generation
+  stage.value = 'scan'
+  notice.value = ''
+  progress.value = { found: 0, scanned: 0 }
+  const scan = await scanSelection([row], source.list, {}, value => {
+    if (run === generation) progress.value = value
+  }, () => run !== generation)
+  if (run !== generation) return
+  await sync()
+  if (run !== generation) return
+  remember(scan)
+  back()
+  tab.value = 'all'
+  notice.value = scan.failed.length ? '核对不完整，请重试' :
+    row.name + ' · ' + status(row).label + ' · 可推送 ' + splitPlan(scan.items, status).send.length + ' 个文件'
+}
+function selectNew() {
+  for (const row of visible.value) {
+    if (['new','partial'].includes(category(row)) && !selected.has(row.id)) toggle(row)
+  }
 }
 async function prepare() {
   if (!selected.size || missing.value || stage.value === 'scan') return
@@ -74,6 +116,10 @@ async function prepare() {
   const next = await scanSelection(chosen.value, source.list, { ...filter },
     value => { if (run === generation) progress.value = value }, () => run !== generation)
   if (run !== generation) return
+  await sync()
+  if (run !== generation) return
+  remember(next)
+  includeSent.value = false
   plan.value = next
   stage.value = 'review'
 }
@@ -84,18 +130,46 @@ async function submit(retry = false) {
     return
   }
   if (!config.value.host) { settings.value = true; return }
-  const batch = retry ? result.value.failed : plan.value.items
+  const batch = retry ? result.value.failed : batchPlan.value.send
   if (!batch.length) return
   const prev = retry ? result.value : { accepted: 0, uncertain: [] }
   const destination = { ...config.value }
   progress.value = { count: batch.length, accepted: 0, failed: 0, uncertain: 0 }
   notice.value = ''
   stage.value = 'sending'
-  const done = await submitBatch(batch, item => service.send(item, destination),
+  // 同源标签页共享提交锁，锁内再读一次最新任务，避免两个窗口同时通过预检。
+  if (navigator.locks?.request) {
+    return navigator.locks.request('pikpakHelper.submit', { ifAvailable: true }, async lock => {
+      if (!lock) {
+        stage.value = retry ? 'result' : 'review'
+        notice.value = '另一个标签页正在推送，请稍后重试。'
+        return
+      }
+      await sendBatch(batch, destination, prev, retry)
+    })
+  }
+  await sendBatch(batch, destination, prev, retry)
+}
+async function sendBatch(batch, destination, prev, retry) {
+  const before = key.value
+  await sync()
+  const refreshed = splitPlan(batch, status, !retry && includeSent.value).send
+  if (offline.value) {
+    stage.value = retry ? 'result' : 'review'
+    notice.value = '同步失败，尚未提交。请先重新同步 Aria2。'
+    return
+  }
+  if (before !== key.value || refreshed.length !== batch.length || (source.route && source.route !== location.pathname)) {
+    stage.value = 'review'
+    notice.value = '任务或页面已变化，尚未发送。请重新确认清单。'
+    return
+  }
+  const done = await submitBatch(batch, item => send(item, destination),
     step => { progress.value = { ...step, count: batch.length } })
   result.value = { accepted: prev.accepted + done.accepted, failed: done.failed, uncertain: [...prev.uncertain, ...done.uncertain] }
   notice.value = ''
   stage.value = 'result'
+  sync()
 }
 async function remove(row) {
   toggle(row)
@@ -111,8 +185,9 @@ function rowSize(row) {
   if (isFolder(row) && sizeOf(row) == null) return '—'
   return (isFolder(row) ? '约 ' : '') + size(sizeOf(row))
 }
-watch([view, query, sort, () => trail.value.length], () => { if (list.value) list.value.scrollTop = 0 })
-watch([stage, settings], async () => {
+watch([view, () => trail.value.at(-1)?.id], () => { tab.value = 'all'; notice.value = '' })
+watch([view, tab, query, sort, () => trail.value.length], () => { if (list.value) list.value.scrollTop = 0 })
+watch([stage, settings, inspected], async () => {
   await nextTick()
   modal.value?.querySelector('h2')?.focus()
 })
@@ -126,6 +201,30 @@ onUnmounted(() => { generation++; checkId++ })
 <template>
   <dialog ref="modal" class="pp-helper" aria-label="PikPak 推送助手" @cancel.prevent="dismiss" @click.stop @mousedown.stop @keydown.stop>
     <AriaConfigDialog v-if="settings" :config="config" :service="service" @save="saved" @back="settings = false"/>
+    <section v-else-if="inspected" class="pp-body">
+      <div class="pp-bar">
+        <button class="pp-icon" aria-label="返回清单" @click="inspected = null"><Icon name="back"/></button>
+        <h2 tabindex="-1">{{ details.label }}</h2>
+      </div>
+      <div class="pp-scroll pp-detail">
+        <h3>{{ inspected.name }}</h3>
+        <p>{{ size(inspected.size) }}</p>
+        <template v-if="details.record">
+          <p>{{ {push:'推送时间',sync:'同步识别时间',manual:'确认时间'}[details.record.origin] }} · {{ new Date(details.record.at).toLocaleString() }}</p>
+          <p>{{ details.record.path }}</p>
+          <p v-if="details.record.gid">GID · {{ details.record.gid }}</p>
+        </template>
+        <template v-if="needsCheck(details.state)">
+          <p class="pp-alert">请先核对 Aria2 任务。未确认前不会再次推送。</p>
+          <div v-for="t in details.possible" :key="t.gid" class="pp-match">
+            <strong>{{ t.reason }}</strong><p>{{ t.path }}</p><p>GID · {{ t.gid }} · {{ {active:'下载中',paused:'已暂停',waiting:'等待中',complete:'已完成'}[t.status] || '已推送' }} · {{ size(t.size) }}</p>
+            <button class="pp-link" :disabled="t.claimed" @click="mark(inspected, t); inspected = null">{{ t.claimed ? '已绑定其他文件' : '确认是此任务' }}</button>
+          </div>
+          <button v-if="!details.possible" class="pp-secondary" @click="mark(inspected); inspected = null">确认已推送</button>
+          <button class="pp-link" @click="allow(inspected); inspected = null">已核对，允许本次推送</button>
+        </template>
+      </div>
+    </section>
     <template v-else>
       <header class="pp-bar">
         <span class="pp-brand"><Icon name="cloud" :size="23"/></span>
@@ -133,9 +232,11 @@ onUnmounted(() => { generation++; checkId++ })
         <button class="pp-state" :class="{ ready: connection === '已连接' }" :disabled="stage === 'sending'" title="重新测试连接" @click="check">
           <i/>{{ connection }}
         </button>
-        <button class="pp-icon" aria-label="Aria2 设置" title="Aria2 设置" :disabled="stage === 'sending'" @click="settings = true"><Icon name="settings" /></button>
+        <button class="pp-icon" aria-label="Aria2 设置" title="Aria2 设置" :disabled="stage === 'sending' || stage === 'scan'" @click="settings = true"><Icon name="settings" /></button>
         <button class="pp-icon" aria-label="关闭" title="关闭" :disabled="stage === 'sending'" @click="dismiss"><Icon name="close" :size="21"/></button>
       </header>
+      <p v-if="storageNote" class="pp-alert">{{ storageNote }}</p>
+      <p v-if="offline && config.host" class="pp-alert">无法同步 Aria2，当前显示本地记录。<button class="pp-link" @click="sync">重试同步</button></p>
       <template v-if="stage === 'pick'">
         <div class="pp-tools">
           <div class="pp-tabs">
@@ -164,10 +265,17 @@ onUnmounted(() => { generation++; checkId++ })
             <button class="pp-link" :disabled="!selected.size" @click="selected.clear()">清空已选</button>
           </template>
         </div>
+        <nav class="pp-history" aria-label="推送状态">
+          <template v-for="(label, id) in groups" :key="id">
+            <button v-if="!['folder','failed','partial'].includes(id) || counters[id] || tab === id" :aria-pressed="tab === id" @click="tab = id">{{ label }} {{ counters[id] }}</button>
+          </template>
+          <button class="pp-sync" :disabled="syncing || !config.host" :title="syncTime ? '上次同步 ' + syncTime : '同步任务和历史记录'" @click="sync"><Icon name="refresh" :size="14"/>{{ syncing ? '同步中' : '同步 Aria2' }}</button>
+        </nav>
         <div class="pp-options">
           <label v-if="view === 'directory'"><input type="checkbox" :checked="all" :indeterminate="checked > 0 && !all" :disabled="!visible.length" @change="toggleAll">
-            {{ query || hasFilter ? '全选筛选结果' : '全选已加载' }} ({{ visible.length }})</label>
+            {{ tab !== 'all' || query || hasFilter ? '全选筛选结果' : '全选已加载' }} ({{ visible.length }})</label>
           <span v-else>已选 {{ selected.size }} 项</span>
+          <button v-if="view === 'directory'" class="pp-link" :disabled="!visible.some(r => ['new','partial'].includes(category(r))) || syncing" @click="selectNew">全选未推送</button>
           <label><input v-model="filter.video" type="checkbox">仅视频</label>
           <select v-model="filter.min" aria-label="最小文件大小">
             <option :value="0">不限大小</option><option v-for="n in [10,100,500]" :key="n" :value="n">≥ {{ n }} MB</option>
@@ -185,13 +293,14 @@ onUnmounted(() => { generation++; checkId++ })
             <Icon :name="isFolder(row) ? 'folder' : isVideo(row) ? 'video' : 'file'" :size="23"/>
             <button v-if="isFolder(row) && view === 'directory'" class="pp-name" :title="row.name" @click="navigate(row)">{{ row.name }} <Icon name="next" :size="14"/></button>
             <span v-else class="pp-name" :title="row.name">{{ row.name }}</span>
+            <HistoryBadge v-if="!row.missing" :folder="isFolder(row)" :info="status(row)" @inspect="inspect(row)"/>
             <span class="pp-size">{{ row.missing ? '待确认' : rowSize(row) }}</span>
             <button v-if="view === 'selected'" class="pp-icon" :aria-label="'移除 ' + row.name" @click="remove(row)"><Icon name="close" :size="16"/></button>
           </div>
           <div v-if="!visible.length && !loading" class="pp-empty">
             <Icon name="folder" :size="40"/>
-            {{ query || (hasFilter && rows.length && view === 'directory') ? '没有符合条件的项目' : view === 'selected' ? '尚未选择文件' : error ? '目录读取失败' : '此目录为空' }}
-            <button v-if="query || hasFilter" class="pp-link" @click="clearFilter">清除筛选</button>
+            {{ tab !== 'all' || query || (hasFilter && rows.length && view === 'directory') ? '没有符合条件的项目' : view === 'selected' ? '尚未选择文件' : error ? '目录读取失败' : '此目录为空' }}
+            <button v-if="tab !== 'all' || query || hasFilter" class="pp-link" @click="tab = 'all'; clearFilter()">清除筛选</button>
             <button v-else-if="view === 'selected'" class="pp-link" @click="switchView('directory')">浏览当前目录</button>
           </div>
         </div>
@@ -200,14 +309,19 @@ onUnmounted(() => { generation++; checkId++ })
         <div class="pp-heading">
           <button class="pp-icon" aria-label="返回选择" @click="back"><Icon name="back"/></button>
           <h3>{{ plan.failed.length ? '目录扫描不完整' : '确认文件清单' }}</h3>
-          <span>{{ plan.items.length }} 个文件 · {{ size(total) }}</span>
+          <span>本次推送 {{ batchPlan.send.length }} 个文件 · {{ size(total) }}</span>
         </div>
         <p v-if="plan.failed.length" class="pp-alert">以下目录未能完整读取，尚未提交任何文件。</p>
+        <div v-if="!plan.failed.length" class="pp-options pp-review">
+          <span>匹配 {{ plan.items.length }} · 跳过已推送 {{ batchPlan.skipped.length }} · 待核对 {{ batchPlan.pending.length }}</span>
+          <label v-if="batchPlan.skipped.length || includeSent"><input v-model="includeSent" type="checkbox">包含已推送文件，重新下载</label>
+        </div>
+        <p v-if="batchPlan.pending.length" class="pp-alert">待核对文件已暂缓。点击对应标签确认旧任务或允许重推。</p>
         <p v-if="plan.skipped" class="pp-note">筛选已排除 {{ plan.skipped }} 个文件</p>
         <div class="pp-scroll">
           <div v-for="f in plan.failed" :key="f.name" class="pp-row"><span class="pp-name">{{ f.name }}</span><span class="pp-danger">{{ f.reason }}</span></div>
-          <div v-for="f in plan.items" :key="f.id" class="pp-row"><Icon :name="isVideo(f) ? 'video' : 'file'"/>
-            <span class="pp-name" :title="[...f.path,f.name].join('/')">{{ [...f.path,f.name].join('/') }}</span><span class="pp-size">{{ size(f.size) }}</span></div>
+          <div v-for="f in plan.items" :key="f.id" class="pp-row" :class="{ 'pp-skipped': !includeSent && category(f) === 'sent' }"><Icon :name="isVideo(f) ? 'video' : 'file'"/>
+            <span class="pp-name" :title="[...f.path,f.name].join('/')">{{ [...f.path,f.name].join('/') }}</span><HistoryBadge :info="status(f)" @inspect="inspect(f)"/><span class="pp-size">{{ size(f.size) }}</span></div>
           <div v-if="!plan.items.length && !plan.failed.length" class="pp-empty">没有可提交的文件，请返回调整选择或筛选条件。</div>
         </div>
       </div>
@@ -217,7 +331,7 @@ onUnmounted(() => { generation++; checkId++ })
         <div class="pp-scroll">
           <p v-if="result.uncertain.length" class="pp-alert">部分请求未收到回执，请先到 Aria2 核对，以免重复提交。</p>
           <div v-for="f in [...result.failed,...result.uncertain]" :key="f.id" class="pp-row"><span class="pp-name" :title="f.name">{{ f.name }}</span><span class="pp-danger">{{ f.reason }}</span></div>
-          <div v-if="result.accepted === plan.items.length" class="pp-empty"><Icon name="check" :size="36"/>所有任务均已接收</div>
+          <div v-if="!result.failed.length && !result.uncertain.length" class="pp-empty"><Icon name="check" :size="36"/>所有任务均已接收</div>
         </div>
       </div>
       <div v-else class="pp-empty" role="status">
@@ -235,9 +349,9 @@ onUnmounted(() => { generation++; checkId++ })
         <button v-else-if="stage === 'scan'" class="pp-secondary" @click="back">取消扫描</button>
         <template v-else-if="stage === 'review'">
           <button v-if="plan.failed.length" class="pp-primary" @click="prepare">重新扫描</button>
-          <button v-else-if="!plan.items.length" class="pp-secondary" @click="back">返回选择</button>
+          <button v-else-if="!batchPlan.send.length" class="pp-secondary" @click="back">返回选择</button>
           <button v-else-if="!config.host" class="pp-primary" @click="settings = true">配置 Aria2</button>
-          <button v-else class="pp-primary" @click="submit()"><Icon name="send" :size="16"/>推送 {{ plan.items.length }} 个文件</button>
+          <button v-else class="pp-primary" @click="submit()"><Icon name="send" :size="16"/>推送 {{ batchPlan.send.length }} 个文件</button>
         </template>
         <template v-else-if="stage === 'result'">
           <button v-if="result.failed.length" class="pp-primary" @click="submit(true)">重试失败项 ({{ result.failed.length }})</button>

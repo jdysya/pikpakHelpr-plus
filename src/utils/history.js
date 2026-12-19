@@ -1,0 +1,168 @@
+import { safePart } from './queue.js'
+import { fileOptions } from './aria.js'
+
+const norm = path => String(path || '').replaceAll('\\', '/').replace(/\/+$/, '')
+const sameSize = (a, b) => Number(a) > 0 && Number(a) === Number(b)
+const labels = {
+  new: '未推送', accepted: '已推送', active: '下载中', waiting: '等待中', paused: '已暂停',
+  complete: '已完成', error: '下载失败', removed: '已取消', uncertain: '待核对', possible: '疑似已推送'
+}
+export const retryable = state => ['new', 'error', 'removed'].includes(state)
+export const needsCheck = state => ['possible', 'uncertain'].includes(state)
+export const isSent = state => !retryable(state) && !needsCheck(state)
+export function historyScope(account, host) {
+  if (!account || !host) return ''
+  const url = new URL(host)
+  return 'pikpakHelper.history.v1:' + JSON.stringify([account, url.origin + url.pathname])
+}
+
+// 只保留匹配所需字段。Aria2 的 files.uris 可能带有临时签名。
+export function taskSummary(task) {
+  const file = task.files?.length === 1 ? task.files[0] : null
+  const path = norm(file?.path)
+  const pikpak = file?.uris?.some(({ uri }) => {
+    try { return /(^|\.)mypikpak\.com$/i.test(new URL(uri).hostname) } catch { return false }
+  })
+  return {
+    gid: task.gid, status: task.status, size: Number(task.totalLength || file?.length),
+    done: Number(task.completedLength), path, name: path.split('/').pop(), pikpak: !!pikpak
+  }
+}
+
+export async function readTasks(call, cancelled = () => false) {
+  const keys = ['gid', 'status', 'totalLength', 'completedLength', 'files']
+  const read = async (method, args) => {
+    const response = await call('aria2.' + method, [...args, keys])
+    if (!Array.isArray(response?.result)) throw new Error('读取 Aria2 任务失败')
+    return response.result.map(taskSummary)
+  }
+  async function pages(method) {
+    const out = []
+    const seen = new Set()
+    for (let offset = 0; !cancelled(); offset += 200) {
+      const page = await read(method, [offset, 200])
+      if (page.length && page.every(t => seen.has(t.gid))) throw new Error('任务分页重复')
+      page.forEach(t => seen.add(t.gid))
+      out.push(...page)
+      if (page.length < 200) return out
+    }
+    return out
+  }
+  const [active, waiting, stopped] = await Promise.all([read('tellActive', []), pages('tellWaiting'), pages('tellStopped')])
+  return new Map([...waiting, ...active, ...stopped].map(t => [t.gid, t]))
+}
+
+export function recordFor(row, config, gid, status, origin = 'push', path = '') {
+  const options = fileOptions({ name: row.name, path: Array.isArray(row.path) ? row.path : [] }, { path: config.path, params: '' })
+  return {
+    id: row.id, name: row.name, size: Number(row.size) || 0,
+    parents: [...new Set([...(row.parents || []), row.parent_id].filter(Boolean))],
+    path: path || [norm(options.dir), options.out].filter(Boolean).join('/'),
+    gid, status, origin, at: Date.now()
+  }
+}
+
+export function describe(record, tasks, offline = false) {
+  const live = tasks.get(record?.gid)
+  let state = live?.status || record?.status || 'new'
+  if (!live && ['active','waiting','paused'].includes(state)) state = 'accepted'
+  let label = labels[state] || '已推送'
+  if (state === 'active' && live?.size > 0) label += ' ' + Math.min(99, Math.floor(100 * live.done / live.size)) + '%'
+  if (offline && live) label += ' · 上次'
+  return { state, label, record }
+}
+
+// 优先匹配 GID。仅当来源、大小、完整落盘路径和双向唯一性都能核对时才自动认领旧任务。
+export function reconcile(rows, records, tasks, config) {
+  const files = new Map(rows.map(r => [r.id, r]))
+  const changes = new Map()
+  const candidates = new Map()
+  const claimed = new Map()
+  const names = new Map()
+  const proposals = new Map()
+  const propose = (task, row) => {
+    if (!proposals.has(task.gid)) proposals.set(task.gid, [])
+    proposals.get(task.gid).push({ task, row })
+  }
+  for (const rec of records.values()) {
+    if (!rec.gid) continue
+    const live = tasks.get(rec.gid)
+    // 旧任务的自动推断可以被后来发现的同名文件推翻；真实回执和人工确认不可被覆盖。
+    if (rec.origin === 'sync' && live && !retryable(live.status)) propose(live, rec)
+    else claimed.set(rec.gid, rec.id)
+    if (live && rec.status !== live.status) changes.set(rec.id, { ...rec, status: live.status })
+  }
+  for (const t of tasks.values()) {
+    if (!t.name || !t.gid) continue
+    if (!names.has(t.name)) names.set(t.name, [])
+    names.get(t.name).push(t)
+  }
+  for (const row of files.values()) {
+    const old = changes.get(row.id) || records.get(row.id)
+    if (old && isSent(old.status)) continue
+    const list = (names.get(safePart(row.name)) || []).filter(t =>
+      t.gid !== old?.gid && (!t.size || sameSize(row.size, t.size)))
+    if (!list.length) continue
+    const expected = recordFor(row, config, '', 'accepted')
+    const strict = list.filter(t => t.pikpak && sameSize(row.size, t.size) &&
+      (t.path === expected.path || (config.path && t.path === norm(config.path) + '/' + safePart(row.name))))
+    const relevant = list.filter(t => !retryable(t.status))
+    if (relevant.length) candidates.set(row.id, relevant.map(t => ({
+      ...t, claimed: claimed.has(t.gid), reason: !t.pikpak ? '无法从任务链接确认 PikPak 来源' :
+        !t.size ? '任务尚未返回文件大小' : !strict.includes(t) ? '保存路径不同' :
+        claimed.has(t.gid) ? '该任务已关联其他文件' : '多个文件或任务符合匹配条件'
+    })))
+    const accepted = strict.filter(t => !retryable(t.status))
+    const exact = accepted.length ? accepted : strict
+    if (exact.length !== 1 || claimed.has(exact[0].gid)) continue
+    const task = exact[0]
+    if (retryable(task.status) && (old || relevant.length)) continue
+    propose(task, row)
+  }
+  for (const matches of proposals.values()) {
+    const conflict = matches.length > 1 || matches.some(({ row }) => records.get(row.id)?.conflict === matches[0].task.gid)
+    if (conflict) {
+      for (const { task, row } of matches) {
+        const reason = '多个网盘文件同名且大小相同，无法确定对应关系'
+        candidates.set(row.id, [{ ...task, reason }])
+        const old = records.get(row.id)
+        if (old?.conflict !== task.gid) {
+          const record = old || recordFor(row, config, '', 'uncertain', 'sync', task.path)
+          changes.set(row.id, { ...record, gid: '', status: 'uncertain', conflict: task.gid })
+        }
+      }
+      continue
+    }
+    const [{ task, row }] = matches
+    if (records.get(row.id)?.gid === task.gid) continue
+    changes.set(row.id, recordFor(row, config, task.gid, task.status, 'sync', task.path))
+    candidates.delete(row.id)
+  }
+  return { changes, candidates }
+}
+
+export function splitPlan(items, status, includeSent = false) {
+  const send = [], skipped = [], pending = []
+  for (const row of items) {
+    const state = status(row).state
+    if (needsCheck(state)) pending.push(row)
+    else if (isSent(state) && !includeSent) skipped.push(row)
+    else send.push(row)
+  }
+  return { send, skipped, pending }
+}
+
+export function folderStatus(ids, stateOf, previous) {
+  if (!ids) return previous ? { state: 'history', label: '曾推送' } : { state: 'unknown', label: '未核对' }
+  let done = 0, pending = 0
+  for (const id of ids) {
+    const state = stateOf(id)
+    if (isSent(state)) done++
+    if (needsCheck(state)) pending++
+  }
+  const total = ids.size
+  if (!total) return { state: 'empty', label: '空文件夹' }
+  if (done === total) return { state: 'complete', label: '全部已推送 ' + done + '/' + total }
+  if (pending) return { state: 'uncertain', label: '已推 ' + done + '/' + total + ' · ' + pending + ' 待核对' }
+  return { state: done ? 'partial' : 'new', label: '已推送 ' + done + '/' + total }
+}

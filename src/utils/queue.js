@@ -39,31 +39,61 @@ export async function scanSelection(rows, list, filter, onProgress, cancelled) {
   const failed = []
   const queue = []
   const skipped = new Set()
-  const add = (row, path) => {
+  const childrenById = new Map()
+  const allFiles = new Map()
+  const add = (row, path, parents = []) => {
     if (isFolder(row)) {
       if (folders.has(row.id)) return
       folders.add(row.id)
-      queue.push({ row, path: [...path, safePart(row.name)] })
+      queue.push({ row, parents: [...parents, row.id], path: [...path, safePart(row.name)] })
     } else if (row.kind !== 'drive#file') {
       failed.push({ name: row.name, reason: '无法识别项目类型' })
-    } else if (!matches(row, filter)) {
-      skipped.add(row.id)
-    } else if (!files.has(row.id)) {
-      files.set(row.id, { id: row.id, name: row.name, size: row.size, path })
+    } else {
+      const item = { id: row.id, name: row.name, size: row.size, path, parents, parent_id: row.parent_id }
+      if (!allFiles.has(row.id)) allFiles.set(row.id, item)
+      if (!matches(row, filter)) skipped.add(row.id)
+      else if (!files.has(row.id)) files.set(row.id, item)
     }
   }
   for (const row of rows) add(row, [])
   for (let i = 0; i < queue.length && !cancelled(); i++) {
-    const { row, path } = queue[i]
+    const { row, path, parents } = queue[i]
     onProgress({ name: row.name, scanned: i, found: files.size })
     try {
       const children = await list(row.id, cancelled)
-      for (const child of children) add(child, path)
+      childrenById.set(row.id, children)
+      for (const child of children) add(child, path, parents)
     } catch (error) {
       failed.push({ name: path.join('/'), reason: error.message })
     }
   }
-  return { items: [...files.values()], failed, skipped: skipped.size }
+  // 目录统计包含被「仅视频」等条件排除的文件，避免把部分推送显示成全部。
+  const members = new Map()
+  if (!failed.length && !cancelled()) {
+    for (const folder of folders) members.set(folder, new Set())
+    for (const [parent, children] of childrenById) {
+      for (const child of children) if (!isFolder(child)) members.get(parent).add(child.id)
+    }
+    // 重叠选区可能先选了子目录，再选父目录。沿反向边传播，按 ID 防环。
+    const ancestors = new Map()
+    for (const [parent, children] of childrenById) {
+      for (const child of children.filter(isFolder)) {
+        if (!ancestors.has(child.id)) ancestors.set(child.id, [])
+        ancestors.get(child.id).push(parent)
+      }
+    }
+    const pending = [...folders]
+    while (pending.length) {
+      const id = pending.pop()
+      for (const parent of ancestors.get(id) || []) {
+        const set = members.get(parent)
+        const count = set.size
+        for (const file of members.get(id)) set.add(file)
+        if (count !== set.size) pending.push(parent)
+      }
+    }
+  }
+  return { items: [...files.values()], allFiles: [...allFiles.values()], members, failed, skipped: skipped.size }
 }
 
 // 以 RPC 回执计数。只允许重试确定失败的项目，响应丢失时保留待核对状态。

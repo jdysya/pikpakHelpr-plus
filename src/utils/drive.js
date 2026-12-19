@@ -41,7 +41,7 @@ export async function loadDriveSelection(ids, store, pathname, getList) {
 
 // 当前网盘把子目录存入 IndexedDB，文件夹自身的 size 通常为 "0"。
 // 仅打开已有数据库，从复合索引读取所选用户和文件夹的子项。
-async function openDriveDb() {
+export async function openDriveDb() {
   const factory = globalThis.indexedDB
   if (!factory?.databases || !(await factory.databases()).some(db => db.name === 'pikpak_drive')) return null
   return new Promise((resolve, reject) => {
@@ -52,7 +52,7 @@ async function openDriveDb() {
   })
 }
 
-function readChildren(db, userId, parentId) {
+export function readChildren(db, userId, parentId) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction('files', 'readonly')
     const request = tx.objectStore('files').index('[user_id+parent_id]').getAll([userId, parentId])
