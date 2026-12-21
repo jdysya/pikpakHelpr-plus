@@ -16,25 +16,41 @@ export function historyScope(account, host) {
   return 'pikpakHelper.history.v1:' + JSON.stringify([account, url.origin + url.pathname])
 }
 
-// 只保留匹配所需字段。Aria2 的 files.uris 可能带有临时签名。
-export function taskSummary(task) {
+// CDN 文件标识只在本轮同步内比较，不是网盘文件 ID。摘要不携带链接或用户标识。
+export function taskSummary(task, sources) {
   const file = task.files?.length === 1 ? task.files[0] : null
   const path = norm(file?.path)
-  const pikpak = file?.uris?.some(({ uri }) => {
-    try { return /(^|\.)mypikpak\.com$/i.test(new URL(uri).hostname) } catch { return false }
-  })
+  let pikpak = false
+  const identities = new Set()
+  const links = new Set(file?.uris?.map(item => item.uri))
+  for (const uri of links) {
+    let url
+    try { url = new URL(uri) } catch { continue }
+    if (!/^https?:$/.test(url.protocol) ||
+        !/(^|\.)mypikpak\.com$|^dl\.pikpak\.(site|io)$/.test(url.hostname)) continue
+    pikpak = true
+    const user = url.searchParams.get('userid')
+    const id = url.searchParams.get('fileid')
+    if (sources && user && id) {
+      const key = JSON.stringify([user, id, url.searchParams.get('g')])
+      if (!sources.has(key)) sources.set(key, Symbol())
+      identities.add(sources.get(key))
+    }
+  }
+  const source = identities.size === 1 ? [...identities][0] : undefined
   return {
     gid: task.gid, status: task.status, size: Number(task.totalLength || file?.length),
-    done: Number(task.completedLength), path, name: path.split('/').pop(), pikpak: !!pikpak
+    done: Number(task.completedLength), path, name: path.split('/').pop(), pikpak: pikpak && identities.size <= 1, source
   }
 }
 
 export async function readTasks(call, cancelled = () => false) {
+  const sources = new Map()
   const keys = ['gid', 'status', 'totalLength', 'completedLength', 'files']
   const read = async (method, args) => {
     const response = await call('aria2.' + method, [...args, keys])
     if (!Array.isArray(response?.result)) throw new Error('读取 Aria2 任务失败')
-    return response.result.map(taskSummary)
+    return response.result.map(task => taskSummary(task, sources))
   }
   async function pages(method) {
     const out = []
@@ -97,6 +113,24 @@ export function reconcile(rows, records, tasks, config) {
     if (!names.has(t.name)) names.set(t.name, [])
     names.get(t.name).push(t)
   }
+  // 在 Aria2 重试会生成新 GID。旧回执和新任务都在时，也能核对未打开目录的记录。
+  const retries = new Map()
+  for (const rec of records.values()) {
+    const live = tasks.get(rec.gid)
+    if (rec.origin !== 'push' || !live?.source || !retryable(live.status) || !live.path) continue
+    const matches = (names.get(live.name) || []).filter(t =>
+      !retryable(t.status) && t.source === live.source && t.path === live.path && sameSize(rec.size, t.size))
+    if (matches.length !== 1) continue
+    const [task] = matches
+    if (claimed.has(task.gid) || proposals.has(task.gid)) continue
+    retries.set(task.gid, retries.has(task.gid) ? null : rec)
+  }
+  for (const [gid, rec] of retries) {
+    if (!rec) continue
+    const task = tasks.get(gid)
+    claimed.set(gid, rec.id)
+    changes.set(rec.id, { ...rec, gid, path: task.path, status: task.status })
+  }
   for (const row of files.values()) {
     const old = changes.get(row.id) || records.get(row.id)
     if (old && isSent(old.status)) continue
@@ -104,14 +138,21 @@ export function reconcile(rows, records, tasks, config) {
       t.gid !== old?.gid && (!t.size || sameSize(row.size, t.size)))
     if (!list.length) continue
     const expected = recordFor(row, config, '', 'accepted')
-    const strict = list.filter(t => t.pikpak && sameSize(row.size, t.size) &&
-      (t.path === expected.path || (config.path && t.path === norm(config.path) + '/' + safePart(row.name))))
+    const original = tasks.get(old?.gid)
+    const savedPath = old?.gid && (original?.path || norm(old.path))
+    const sameSource = t => !original?.source || t.source === original.source
+    const strict = list.filter(t => t.pikpak && sameSource(t) && sameSize(row.size, t.size) &&
+      (savedPath ? t.path === savedPath :
+        t.path === expected.path || (config.path && t.path === norm(config.path) + '/' + safePart(row.name))))
     const relevant = list.filter(t => !retryable(t.status))
     if (relevant.length) candidates.set(row.id, relevant.map(t => ({
       ...t, claimed: claimed.has(t.gid), reason: !t.pikpak ? '无法从任务链接确认 PikPak 来源' :
+        !sameSource(t) ? '无法确认与原下载来自同一文件' :
         !t.size ? '任务尚未返回文件大小' : !strict.includes(t) ? '保存路径不同' :
         claimed.has(t.gid) ? '该任务已关联其他文件' : '多个文件或任务符合匹配条件'
     })))
+    // 有原始来源的推送回执已做过全局核对。局部列表不能绕过多条回执间的冲突。
+    if (original?.source && old.origin === 'push') continue
     const accepted = strict.filter(t => !retryable(t.status))
     const exact = accepted.length ? accepted : strict
     if (exact.length !== 1 || claimed.has(exact[0].gid)) continue
@@ -135,7 +176,10 @@ export function reconcile(rows, records, tasks, config) {
     }
     const [{ task, row }] = matches
     if (records.get(row.id)?.gid === task.gid) continue
-    changes.set(row.id, recordFor(row, config, task.gid, task.status, 'sync', task.path))
+    const matched = recordFor(row, config, task.gid, task.status, 'sync', task.path)
+    const parents = records.get(row.id)?.parents
+    if (parents) matched.parents = [...new Set([...parents, ...matched.parents])]
+    changes.set(row.id, matched)
     candidates.delete(row.id)
   }
   return { changes, candidates }

@@ -97,25 +97,40 @@ export async function scanSelection(rows, list, filter, onProgress, cancelled) {
 }
 
 // 以 RPC 回执计数。只允许重试确定失败的项目，响应丢失时保留待核对状态。
-export async function submitBatch(items, send, update, concurrency = 5) {
+export const linkInterval = 500
+export async function submitBatch(items, send, update, { stopped = () => false, interval = linkInterval } = {}) {
   const failed = []
   const uncertain = []
   let next = 0
   let accepted = 0
-  const worker = async () => {
-    while (next < items.length) {
-      const item = items[next++]
-      try {
-        const gid = await send(item)
-        if (!gid) throw Object.assign(new Error('未收到任务编号'), { uncertain: true })
-        accepted++
-      } catch (error) {
-        const target = error?.uncertain ? uncertain : failed
-        target.push({ ...item, reason: error?.message || '请求失败' })
-      }
-      update({ accepted, failed: failed.length, uncertain: uncertain.length })
+  let paused = false
+  // 上一个请求收到回执后再等待，避免短时间内集中取链。停止时不打断已发出的 RPC。
+  while (next < items.length && !stopped() && !paused) {
+    if (next && interval) await new Promise(resolve => setTimeout(resolve, interval))
+    if (stopped()) break
+    const item = items[next++]
+    try {
+      const gid = await send(item)
+      if (!gid) throw Object.assign(new Error('未收到任务编号'), { uncertain: true })
+      accepted++
+    } catch (error) {
+      const target = error?.uncertain ? uncertain : failed
+      target.push({ ...item, reason: error?.message || '请求失败' })
+      paused = !!error?.pauseBatch
     }
+    update({ accepted, failed: failed.length, uncertain: uncertain.length })
   }
-  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker))
-  return { accepted, failed, uncertain }
+  return { accepted, failed, uncertain, unsent: items.slice(next), paused }
+}
+
+// 重试只替换实际处理的条目。未勾选的失败项仍留在清单，回执不明的任务绝不自动重发。
+export function mergeResult(previous, batch, done) {
+  const attempted = new Set(batch.map(f => f.id))
+  const keep = f => !attempted.has(f.id)
+  return {
+    accepted: previous.accepted + done.accepted,
+    failed: [...previous.failed.filter(keep), ...done.failed],
+    unsent: [...previous.unsent.filter(keep), ...done.unsent],
+    uncertain: [...previous.uncertain, ...done.uncertain]
+  }
 }

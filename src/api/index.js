@@ -2,10 +2,11 @@ import { GM_xmlhttpRequest } from '$'
 import { isSharePage, getShareId, getSharePageData } from '../utils/index.js'
 
 import { driveDeviceId } from '../utils/drive.js'
+import { readResponse } from '../utils/pikpakResponse.js'
 import { collectPages } from '../utils/queue.js'
 
 // 对列表请求与 RPC 都校验 HTTP 状态，禁止把错误 JSON 当作空文件夹。
-async function request(url, { method = 'GET', data, headers = {} } = {}) {
+async function request(url, { method = 'GET', data, headers = {}, action = '读取目录' } = {}) {
   const body = data ? JSON.stringify(data) : undefined
   if (body) headers = { 'Content-Type': 'application/json', ...headers }
   const timeout = 30000
@@ -29,15 +30,7 @@ async function request(url, { method = 'GET', data, headers = {} } = {}) {
     status = result.status
     response = await result.text()
   }
-  if (!(status >= 200 && status < 300)) throw new Error('请求失败 HTTP ' + status)
-  if (typeof response === 'string') {
-    try { response = JSON.parse(response) } catch { throw new Error('服务返回了无效数据') }
-  }
-  if (!response || typeof response !== 'object') throw new Error('服务未返回数据')
-  if (method === 'GET' && (response.error || response.error_description)) {
-    throw new Error('网盘请求失败，请检查登录状态和访问权限')
-  }
-  return response
+  return readResponse(status, response, method, action)
 }
 
 // ── 请求头构造 ──
@@ -133,7 +126,7 @@ export async function getDownload(id) {
     const url = `https://api-drive.mypikpak.com/drive/v1/share/file_info?share_id=${shareId}&file_id=${encodeURIComponent(id)}&pass_code_token=${encodeURIComponent(passCodeToken)}`
     const headers = getHeader()
 
-    const res = await request(url, { headers })
+    const res = await request(url, { headers, action: '取链' })
     const fileInfo = res.file_info
     if (!fileInfo) throw new Error('无法获取下载链接：file_info 为空')
 
@@ -147,7 +140,7 @@ export async function getDownload(id) {
   }
 
   // 普通页面
-  return request(`https://api-drive.mypikpak.com/drive/v1/files/${encodeURIComponent(id)}?`, { headers: getHeader() })
+  return request(`https://api-drive.mypikpak.com/drive/v1/files/${encodeURIComponent(id)}?`, { headers: getHeader(), action: '取链' })
 }
 
 // ── Aria2 RPC 推送 ──

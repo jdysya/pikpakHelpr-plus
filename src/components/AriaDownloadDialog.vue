@@ -2,9 +2,11 @@
 import { computed, onMounted, onUnmounted, ref, watch, nextTick } from 'vue'
 import { usePicker } from '../composables/usePicker.js'
 import { formatBytes } from '../utils/format.js'
-import { isFolder, isVideo, scanSelection, submitBatch } from '../utils/queue.js'
+import { isFolder, isVideo, scanSelection, submitBatch, mergeResult, linkInterval } from '../utils/queue.js'
 import { useHistory } from '../composables/useHistory.js'
 import { splitPlan, needsCheck } from '../utils/history.js'
+import { useBatchSelection } from '../composables/useBatchSelection.js'
+import BatchFilter from './BatchFilter.vue'
 import HistoryBadge from './HistoryBadge.vue'
 import Icon from './Icon.vue'
 import AriaConfigDialog from './AriaConfigDialog.vue'
@@ -35,9 +37,46 @@ const connection = ref('')
 const notice = ref('')
 const progress = ref({})
 const plan = ref({ items: [], failed: [], skipped: 0 })
-const result = ref({ accepted: 0, failed: [], uncertain: [] })
+const emptyResult = () => ({ accepted: 0, failed: [], uncertain: [], unsent: [] })
+const result = ref(emptyResult())
+const stopping = ref(false)
+const checking = ref(false)
+const stoppingCheck = ref(false)
+const checks = ref(new Map())
+const retryRows = computed(() => [...result.value.failed, ...result.value.unsent])
 const batchPlan = computed(() => splitPlan(plan.value.items, status, includeSent.value))
-const total = computed(() => batchPlan.value.send.reduce((sum, row) => sum + (Number(row.size) || 0), 0))
+const selection = useBatchSelection(computed(() => batchPlan.value.send))
+const retrySelection = useBatchSelection(computed(() => splitPlan(retryRows.value, status).send))
+
+async function checkLinks() {
+  if (checking.value) { stoppingCheck.value = true; return }
+  if (source.route !== location.pathname) { notice.value = '页面已切换，请重新打开助手'; return }
+  const items = retrySelection.items.slice()
+  const run = ++generation
+  checking.value = true
+  stoppingCheck.value = false
+  checks.value.clear()
+  let ok = 0
+  notice.value = '正在检查链接，不会推送到 Aria2'
+  try {
+    for (const f of items) {
+      if (stoppingCheck.value || run !== generation || source.route !== location.pathname) break
+      try {
+        await service.checkLink(f.id)
+        checks.value.set(f.id, '可获取链接')
+        ok++
+      } catch (error) {
+        checks.value.set(f.id, error.message)
+        if (error.pauseBatch) {
+          notice.value = '已暂停检查 · ' + error.message
+          break
+        }
+      }
+      notice.value = '已检查 ' + checks.value.size + '/' + items.length + ' · 可取链 ' + ok + ' · 未提交下载'
+      if (checks.value.size < items.length) await new Promise(resolve => setTimeout(resolve, linkInterval))
+    }
+  } finally { checking.value = false }
+}
 const hasFilter = computed(() => filter.video || filter.min > 0)
 const estimateLabel = computed(() => {
   if (!selected.size) return ''
@@ -65,12 +104,16 @@ async function check() {
 }
 function saved(value) {
   if (stage.value !== 'pick') back()
+  selection.reset()
+  retrySelection.reset()
+  checks.value.clear()
   config.value = value
   settings.value = false
   notice.value = ''
   check()
 }
 function dismiss() {
+  if (checking.value) { stoppingCheck.value = true; return }
   if (inspected.value) { inspected.value = null; return }
   if (settings.value) { settings.value = false; return }
   if (stage.value === 'sending') { notice.value = '正在等待 Aria2 回执，请稍候'; return }
@@ -124,15 +167,16 @@ async function prepare() {
   stage.value = 'review'
 }
 async function submit(retry = false) {
-  if (stage.value !== (retry ? 'result' : 'review') || plan.value.failed.length) return
+  if (checking.value || stage.value !== (retry ? 'result' : 'review') || plan.value.failed.length) return
   if (source.route && source.route !== location.pathname) {
     notice.value = '页面已切换，请关闭后重新打开助手'
     return
   }
   if (!config.value.host) { settings.value = true; return }
-  const batch = retry ? result.value.failed : batchPlan.value.send
+  const batch = (retry ? retrySelection : selection).items.slice()
   if (!batch.length) return
-  const prev = retry ? result.value : { accepted: 0, uncertain: [] }
+  const prev = retry ? result.value : emptyResult()
+  stopping.value = false
   const destination = { ...config.value }
   progress.value = { count: batch.length, accepted: 0, failed: 0, uncertain: 0 }
   notice.value = ''
@@ -160,14 +204,18 @@ async function sendBatch(batch, destination, prev, retry) {
     return
   }
   if (before !== key.value || refreshed.length !== batch.length || (source.route && source.route !== location.pathname)) {
-    stage.value = 'review'
+    stage.value = retry ? 'result' : 'review'
     notice.value = '任务或页面已变化，尚未发送。请重新确认清单。'
     return
   }
   const done = await submitBatch(batch, item => send(item, destination),
-    step => { progress.value = { ...step, count: batch.length } })
-  result.value = { accepted: prev.accepted + done.accepted, failed: done.failed, uncertain: [...prev.uncertain, ...done.uncertain] }
-  notice.value = ''
+    step => { progress.value = { ...step, count: batch.length } },
+    { stopped: () => stopping.value || source.route !== location.pathname })
+  result.value = mergeResult(prev, batch, done)
+  for (const item of batch) checks.value.delete(item.id)
+  notice.value = done.unsent.length
+    ? (done.paused ? 'PikPak 要求限速或验证，已暂停。' : '已停止。') + '剩余 ' + done.unsent.length + ' 项尚未提交。'
+    : ''
   stage.value = 'result'
   sync()
 }
@@ -195,7 +243,7 @@ onMounted(() => {
   modal.value.showModal()
   check()
 })
-onUnmounted(() => { generation++; checkId++ })
+onUnmounted(() => { stopping.value = true; generation++; checkId++ })
 </script>
 
 <template>
@@ -229,11 +277,11 @@ onUnmounted(() => { generation++; checkId++ })
       <header class="pp-bar">
         <span class="pp-brand"><Icon name="cloud" :size="23"/></span>
         <h2 tabindex="-1">推送到 Aria2</h2>
-        <button class="pp-state" :class="{ ready: connection === '已连接' }" :disabled="stage === 'sending'" title="重新测试连接" @click="check">
+        <button class="pp-state" :class="{ ready: connection === '已连接' }" :disabled="checking || stage === 'sending'" title="重新测试连接" @click="check">
           <i/>{{ connection }}
         </button>
-        <button class="pp-icon" aria-label="Aria2 设置" title="Aria2 设置" :disabled="stage === 'sending' || stage === 'scan'" @click="settings = true"><Icon name="settings" /></button>
-        <button class="pp-icon" aria-label="关闭" title="关闭" :disabled="stage === 'sending'" @click="dismiss"><Icon name="close" :size="21"/></button>
+        <button class="pp-icon" aria-label="Aria2 设置" title="Aria2 设置" :disabled="checking || stage === 'sending' || stage === 'scan'" @click="settings = true"><Icon name="settings" /></button>
+        <button class="pp-icon" aria-label="关闭" title="关闭" :disabled="checking || stage === 'sending'" @click="dismiss"><Icon name="close" :size="21"/></button>
       </header>
       <p v-if="storageNote" class="pp-alert">{{ storageNote }}</p>
       <p v-if="offline && config.host" class="pp-alert">无法同步 Aria2，当前显示本地记录。<button class="pp-link" @click="sync">重试同步</button></p>
@@ -309,29 +357,47 @@ onUnmounted(() => { generation++; checkId++ })
         <div class="pp-heading">
           <button class="pp-icon" aria-label="返回选择" @click="back"><Icon name="back"/></button>
           <h3>{{ plan.failed.length ? '目录扫描不完整' : '确认文件清单' }}</h3>
-          <span>本次推送 {{ batchPlan.send.length }} 个文件 · {{ size(total) }}</span>
+          <span>本次推送 {{ selection.items.length }} 个文件 · {{ size(selection.size) }}</span>
         </div>
         <p v-if="plan.failed.length" class="pp-alert">以下目录未能完整读取，尚未提交任何文件。</p>
         <div v-if="!plan.failed.length" class="pp-options pp-review">
-          <span>匹配 {{ plan.items.length }} · 跳过已推送 {{ batchPlan.skipped.length }} · 待核对 {{ batchPlan.pending.length }}</span>
+          <span>已排除 {{ batchPlan.send.length - selection.items.length }} · 跳过已推送 {{ batchPlan.skipped.length }} · 待核对 {{ batchPlan.pending.length }}</span>
           <label v-if="batchPlan.skipped.length || includeSent"><input v-model="includeSent" type="checkbox">包含已推送文件，重新下载</label>
         </div>
+        <BatchFilter v-if="!plan.failed.length && batchPlan.send.length" :selection="selection"/>
         <p v-if="batchPlan.pending.length" class="pp-alert">待核对文件已暂缓。点击对应标签确认旧任务或允许重推。</p>
         <p v-if="plan.skipped" class="pp-note">筛选已排除 {{ plan.skipped }} 个文件</p>
         <div class="pp-scroll">
           <div v-for="f in plan.failed" :key="f.name" class="pp-row"><span class="pp-name">{{ f.name }}</span><span class="pp-danger">{{ f.reason }}</span></div>
-          <div v-for="f in plan.items" :key="f.id" class="pp-row" :class="{ 'pp-skipped': !includeSent && category(f) === 'sent' }"><Icon :name="isVideo(f) ? 'video' : 'file'"/>
-            <span class="pp-name" :title="[...f.path,f.name].join('/')">{{ [...f.path,f.name].join('/') }}</span><HistoryBadge :info="status(f)" @inspect="inspect(f)"/><span class="pp-size">{{ size(f.size) }}</span></div>
+          <div v-for="f in plan.items" :key="f.id" class="pp-row" :class="{ 'pp-skipped': !selection.checked(f) }">
+            <input type="checkbox" :aria-label="'本次推送 ' + f.name" :checked="selection.checked(f)"
+              :disabled="!selection.enabled.has(f.id) || !!plan.failed.length" @change="selection.toggle(f, $event.target.checked)">
+            <Icon :name="isVideo(f) ? 'video' : 'file'"/>
+            <span class="pp-name" :title="[...f.path,f.name].join('/')">{{ [...f.path,f.name].join('/') }}</span>
+            <span v-if="selection.available.has(f.id) && !selection.enabled.has(f.id)" class="pp-new">关键词排除</span>
+            <HistoryBadge v-else :info="status(f)" @inspect="inspect(f)"/><span class="pp-size">{{ size(f.size) }}</span></div>
           <div v-if="!plan.items.length && !plan.failed.length" class="pp-empty">没有可提交的文件，请返回调整选择或筛选条件。</div>
         </div>
       </div>
       <div v-else-if="stage === 'result'" class="pp-body">
-        <div class="pp-heading" role="status"><h3>提交结果</h3><span>已接收 {{ result.accepted }} · 失败 {{ result.failed.length }} · 待核对 {{ result.uncertain.length }}</span></div>
-        <p class="pp-note">已接收表示任务已加入 Aria2，实际下载进度请在下载器中查看。</p>
+        <div class="pp-heading" role="status"><h3>提交结果</h3>
+          <span>已接收 {{ result.accepted }} · 失败 {{ result.failed.length }} · 待核对 {{ result.uncertain.length }}<template v-if="result.unsent.length"> · 未发送 {{ result.unsent.length }}</template></span>
+        </div>
+        <p class="pp-note">{{ retryRows.length ? '只处理勾选项。「检查链接」仅请求 PikPak，不会添加下载任务。' : '已接收表示任务已加入 Aria2，实际下载进度请在下载器中查看。' }}</p>
+        <BatchFilter v-if="retryRows.length" :selection="retrySelection" retry :checking="checking" @check="checkLinks"/>
         <div class="pp-scroll">
+          <div v-for="f in retryRows" :key="f.id" class="pp-row" :class="{ 'pp-skipped': !retrySelection.checked(f) }">
+            <input type="checkbox" :aria-label="'选择重试 ' + f.name" :checked="retrySelection.checked(f)"
+              :disabled="checking || !retrySelection.enabled.has(f.id)" @change="retrySelection.toggle(f, $event.target.checked)">
+            <span class="pp-name" :title="[...f.path, f.name].join('/')">{{ f.name }}</span>
+            <span v-if="!retrySelection.available.has(f.id)" class="pp-new">{{ status(f).label }} · 已暂缓</span>
+            <span v-else-if="!retrySelection.enabled.has(f.id)" class="pp-new">关键词排除</span>
+            <span v-else-if="checks.has(f.id)" :class="checks.get(f.id) === '可获取链接' ? 'pp-ok' : 'pp-danger'" :title="f.reason">{{ checks.get(f.id) }}</span>
+            <span v-else :class="f.reason ? 'pp-danger' : 'pp-new'">{{ f.reason || '未发送' }}</span>
+          </div>
           <p v-if="result.uncertain.length" class="pp-alert">部分请求未收到回执，请先到 Aria2 核对，以免重复提交。</p>
-          <div v-for="f in [...result.failed,...result.uncertain]" :key="f.id" class="pp-row"><span class="pp-name" :title="f.name">{{ f.name }}</span><span class="pp-danger">{{ f.reason }}</span></div>
-          <div v-if="!result.failed.length && !result.uncertain.length" class="pp-empty"><Icon name="check" :size="36"/>所有任务均已接收</div>
+          <div v-for="f in result.uncertain" :key="f.id" class="pp-row"><span class="pp-name" :title="f.name">{{ f.name }}</span><span class="pp-danger">{{ f.reason }}</span></div>
+          <div v-if="!retryRows.length && !result.uncertain.length" class="pp-empty"><Icon name="check" :size="36"/>所有任务均已接收</div>
         </div>
       </div>
       <div v-else class="pp-empty" role="status">
@@ -350,12 +416,14 @@ onUnmounted(() => { generation++; checkId++ })
         <template v-else-if="stage === 'review'">
           <button v-if="plan.failed.length" class="pp-primary" @click="prepare">重新扫描</button>
           <button v-else-if="!batchPlan.send.length" class="pp-secondary" @click="back">返回选择</button>
+          <button v-else-if="!selection.items.length" class="pp-primary" disabled>未选择文件</button>
           <button v-else-if="!config.host" class="pp-primary" @click="settings = true">配置 Aria2</button>
-          <button v-else class="pp-primary" @click="submit()"><Icon name="send" :size="16"/>推送 {{ batchPlan.send.length }} 个文件</button>
+          <button v-else class="pp-primary" @click="submit()"><Icon name="send" :size="16"/>推送 {{ selection.items.length }} 个文件</button>
         </template>
+        <button v-else-if="stage === 'sending'" class="pp-secondary" :disabled="stopping" @click="stopping = true">{{ stopping ? '等待在途请求结束' : '停止后续推送' }}</button>
         <template v-else-if="stage === 'result'">
-          <button v-if="result.failed.length" class="pp-primary" @click="submit(true)">重试失败项 ({{ result.failed.length }})</button>
-          <button class="pp-secondary" @click="dismiss">完成</button>
+          <button v-if="retryRows.length" class="pp-primary" :disabled="checking || !retrySelection.items.length" @click="submit(true)">{{ result.unsent.length ? '提交所选' : '重试所选' }} ({{ retrySelection.items.length }})</button>
+          <button class="pp-secondary" :disabled="checking" @click="dismiss">完成</button>
         </template>
       </footer>
     </template>

@@ -102,3 +102,55 @@ test('多次失败后的唯一活动任务优先，手工确认不覆盖', () =>
   assert.equal(next.changes.size,0)
   assert.equal(next.candidates.size,0)
 })
+
+function cdnJob(gid, status, { host = 'dl.pikpak.site', id = 'cdn-file', path = '/movies/sub/a.mp4', size = 100 } = {}) {
+  const uri = 'https://' + host + '/download?userid=cdn-user&fileid=' + id + '&g=checksum&signature=' + gid
+  return { gid, status, totalLength: String(status === 'error' ? 0 : size),
+    completedLength: String(status === 'complete' ? size : 0), files: [{ path, uris: [{ uri }, { uri }] }] }
+}
+const stopped = (...rows) => readTasks(async method => ({ result: method.endsWith('Stopped') ? rows : [] }))
+const failed = { ...rec, path: '/movies/sub/a.mp4', parents: ['p', 'root'], status: 'error' }
+const prior = new Map([['a', failed]])
+
+test('跨目录重试以新 GID 为准，原任务零字节，重复同步和清理历史后仍跳过', async () => {
+  const old = cdnJob('g1','error')
+  const done = cdnJob('g2','complete',{ host:'dl.pikpak.io' })
+  for (const tasks of [await stopped(done,old), await stopped(old,done)]) {
+    const { changes, candidates } = reconcile([],prior,tasks,conf)
+    assert.deepEqual(changes.get('a'), { ...failed, gid:'g2', status:'complete' })
+    assert.equal(candidates.size,0)
+    assert.doesNotMatch(JSON.stringify([...tasks.values(),...changes.values()]),/cdn-user|cdn-file|checksum|signature|https:/)
+    for (const later of [tasks,await stopped(old),empty]) {
+      assert.equal(reconcile([file('a')],changes,later,conf).changes.size,0)
+      const status = () => describe(changes.get('a'),later)
+      assert.equal(status().label,'已完成')
+      assert.equal(splitPlan([file('a')],status).skipped.length,1)
+    }
+  }
+})
+
+test('跨队列匹配重试，原任务被清理后优先核对推送时的保存路径', async () => {
+  const tasks = await readTasks(async method => ({ result: method.endsWith('Active') ? [cdnJob('g2','active')] :
+    method.endsWith('Stopped') ? [cdnJob('g1','error')] : [] }))
+  assert.equal(reconcile([],prior,tasks,conf).changes.get('a').status,'active')
+  const done = await stopped(cdnJob('g2','complete'))
+  assert.equal(reconcile([file('a')],prior,done,{...conf,path:'/changed'}).changes.get('a').gid,'g2')
+})
+
+test('来源、路径、大小冲突或存在多份重试时不自动认领', async () => {
+  const old = cdnJob('g1','error')
+  const done = cdnJob('g2','complete')
+  for (const job of [{id:'other'}, {host:'dl.pikpak.site.example.org'}, {host:'web.pikpak.io'},
+    {host:'notmypikpak.com'}, {path:'/movies/a.mp4'}, {size:101}, {size:0}, {}]) {
+    const tasks = await stopped(old,cdnJob('g3','complete',job),...(Object.keys(job).length ? [] : [done]))
+    const result = reconcile([file('a')],prior,tasks,conf)
+    assert.equal(result.changes.size,0)
+    if (job.size !== 101) assert.ok(result.candidates.has('a'))
+  }
+  for (const gid of ['g2','g3']) {
+    const tasks = await stopped(old,done,cdnJob('g3','error'))
+    const other = { ...failed, id:'b', gid, status:tasks.get(gid).status }
+    const both = new Map([...prior,['b',other]])
+    assert.equal(reconcile([file('a')],both,tasks,conf).changes.size,0)
+  }
+})

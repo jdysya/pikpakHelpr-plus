@@ -18,11 +18,16 @@ export function fileOptions(item, config) {
   return options
 }
 
-export async function submitFile(item, config, fetchLink, rpc) {
-  const options = fileOptions(item, config)
-  const info = await fetchLink(item.id)
+export async function resolveLink(id, fetchLink) {
+  const info = await fetchLink(id)
   const link = info?.web_content_link
   if (!/^https?:\/\//i.test(link)) throw new Error('未获取到下载链接')
+  return link
+}
+
+export async function submitFile(item, config, fetchLink, rpc) {
+  const options = fileOptions(item, config)
+  const link = await resolveLink(item.id, fetchLink)
   let response
   try {
     response = await rpc(config, 'aria2.addUri', [[link], options])

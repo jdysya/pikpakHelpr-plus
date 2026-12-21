@@ -196,3 +196,24 @@ dialog.pp-helper {
   margin: 0;
   box-shadow: 0 1px 4px #13254329;
 }
+
+.pp-helper .pp-batch-filter {
+  display:flex; align-items:center; gap:16px; flex-wrap:wrap; flex:none;
+  padding:10px 24px; font-size:13px; border-bottom:1px solid var(--pp-line);
+}
+.pp-helper .pp-batch-filter label { display:flex; align-items:center; gap:8px; cursor:pointer; }
+.pp-helper .pp-word-filter {
+  display:flex; flex:1; min-width:200px; align-items:center; gap:9px;
+  border:1px solid #dce3ee; border-radius:8px; padding-right:8px;
+}
+.pp-helper .pp-word-filter:focus-within { border-color:var(--pp-blue); }
+.pp-helper .pp-word-filter select { height:34px; padding:0 6px; border:0; background:#f3f7ff; color:#185bc5; }
+.pp-helper .pp-word-filter input { flex:1; width:100%; min-width:0; color:inherit; font:inherit; border:0; background:none; outline:none; }
+.pp-helper .pp-ok { font-size:13px; color:#117752; }
+.pp-helper .pp-row input:disabled { cursor:default; }
+.pp-helper .pp-row .pp-danger { font-size:12px; text-align:right; }
+@media(max-width:620px) {
+  .pp-helper .pp-batch-filter { gap:8px 14px; padding:9px 14px; }
+  .pp-helper .pp-batch-filter label { margin-right:auto; }
+  .pp-helper .pp-word-filter { order:-1; flex-basis:100%; }
+}

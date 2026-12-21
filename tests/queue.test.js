@@ -48,24 +48,26 @@ test('视频与大小筛选应用到目录内容', async () => {
   assert.deepEqual(plan.items.map(x => x.id), ['v'])
 })
 
-test('15 个阻塞任务计入 0 个完成项，并发最多 5 个', async () => {
-  let release, active = 0, peak = 0
+test('串行取链，等待回执后才开始下一项，停止时保留未发送项', async () => {
+  let release
+  let stop = false
   const wait = new Promise(resolve => { release = resolve })
-  const updates = []
-  const batch = submitBatch(Array.from({length:15}, (_,i) => file(String(i))), async () => {
-    peak = Math.max(peak, ++active)
+  const updates = [], started = []
+  const rows = [file('a'),file('b'),file('c')]
+  const batch = submitBatch(rows, async f => {
+    started.push(f.id)
     await wait
-    active--
     return 'gid'
-  }, value => updates.push(value))
-  await Promise.resolve()
-  assert.equal(peak, 5)
+  }, step => updates.push(step), { stopped: () => stop })
+  assert.deepEqual(started, ['a'])
   assert.equal(updates.length, 0)
+  stop = true
   release()
   const result = await batch
-  assert.equal(peak, 5)
-  assert.equal(result.accepted, 15)
-  assert.deepEqual(updates.map(s => s.accepted), Array.from({length:15}, (_,i)=>i+1))
+  assert.equal(result.accepted, 1)
+  assert.deepEqual(started, ['a'])
+  assert.deepEqual(result.unsent, rows.slice(1))
+  assert.equal(updates.length, 1)
 })
 
 test('无回执和明确失败分开，重试不提交已接收或待核对项', async () => {
@@ -73,7 +75,7 @@ test('无回执和明确失败分开，重试不提交已接收或待核对项',
   const result = await submitBatch([file('a'),file('b'),file('c')], async row => {
     if (row.id === 'b') throw Error('链接失败')
     return row.id === 'a' ? 'gid' : null
-  }, noop)
+  }, noop, { interval: 0 })
   assert.equal(result.accepted,1)
   assert.deepEqual(result.uncertain.map(x => x.id),['c'])
   await submitBatch(result.failed, async row => {sent.push(row.id);return 'gid'}, noop)

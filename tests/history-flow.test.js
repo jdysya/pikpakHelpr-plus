@@ -32,13 +32,13 @@ function setup(t) {
   return { disk, service, mount }
 }
 
-test('并发提交、关闭重开、刷新进度、任务清理与增量再推送', async t => {
+test('批量提交、关闭重开、刷新进度、任务清理与增量再推送', async t => {
   const {disk,service,mount} = setup(t)
   const files = Array.from({length:12},(_,i)=>file(String(i)))
   const plan = await scan(files)
   const first = await mount()
   first.remember(plan)
-  const done = await submitBatch(plan.items,x=>first.send(x,config),()=>{})
+  const done = await submitBatch(plan.items,x=>first.send(x,config),()=>{},{interval:0})
   assert.equal(done.accepted,12)
   assert.equal(first.status(folder).label,'全部已推送 12/12')
   assert.doesNotMatch([...disk.values()].join(),/never-save/)
@@ -67,7 +67,7 @@ test('响应丢失持久暂缓，明确失败可重试，允许本次推送不�
   const api = await mount()
   const plan = await scan([file('a'),file('b')])
   service.send = async row=>{throw Object.assign(new Error('timeout'),{uncertain:row.id==='a'})}
-  const result = await submitBatch(plan.items,x=>api.send(x,config),()=>{})
+  const result = await submitBatch(plan.items,x=>api.send(x,config),()=>{},{interval:0})
   assert.equal(result.uncertain.length,1)
   assert.equal(result.failed.length,1)
   api.close()
