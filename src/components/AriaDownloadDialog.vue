@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch, nextTick } from 'vue'
+import { smartVideo } from '../utils/smartVideo.js'
 import { usePicker } from '../composables/usePicker.js'
 import { formatBytes } from '../utils/format.js'
 import { isFolder, isVideo, scanSelection, submitBatch, mergeResult, linkInterval } from '../utils/queue.js'
@@ -45,7 +46,26 @@ const stoppingCheck = ref(false)
 const checks = ref(new Map())
 const retryRows = computed(() => [...result.value.failed, ...result.value.unsent])
 const batchPlan = computed(() => splitPlan(plan.value.items, status, includeSent.value))
-const selection = useBatchSelection(computed(() => batchPlan.value.send))
+const smart = ref(false)
+const onlyPicked = ref(false)
+const smartScope = computed(() => selected.size ? chosen.value : visible.value)
+const suggestions = computed(() => smart.value && !plan.value.failed.length ? smartVideo(plan.value.items) : null)
+const selection = useBatchSelection(computed(() => batchPlan.value.send), suggestions)
+function smartReason(file) {
+  const { pick, reason } = suggestions.value.get(file.id)
+  if (selection.checked(file) === pick) return reason
+  return pick ? '手动取消' : '手动补选'
+}
+const reviewRows = computed(() => {
+  if (!suggestions.value) return plan.value.items
+  const first = [], rest = []
+  for (const f of plan.value.items) {
+    if (onlyPicked.value && !selection.checked(f)) continue
+    if (suggestions.value.get(f.id)?.pick && selection.available.has(f.id)) first.push(f)
+    else rest.push(f)
+  }
+  return first.concat(rest)
+})
 const retrySelection = useBatchSelection(computed(() => splitPlan(retryRows.value, status).send))
 
 async function checkLinks() {
@@ -150,13 +170,17 @@ function selectNew() {
     if (['new','partial'].includes(category(row)) && !selected.has(row.id)) toggle(row)
   }
 }
-async function prepare() {
-  if (!selected.size || missing.value || stage.value === 'scan') return
+async function prepare(useSmart = false) {
+  const scope = useSmart ? smartScope.value : chosen.value
+  if (!scope.length || missing.value || stage.value === 'scan') return
+  if (useSmart || smart.value) selection.reset()
+  smart.value = useSmart
+  onlyPicked.value = false
   const run = ++generation
   stage.value = 'scan'
   notice.value = ''
   progress.value = { found: 0, scanned: 0 }
-  const next = await scanSelection(chosen.value, source.list, { ...filter },
+  const next = await scanSelection(scope, source.list, { ...filter },
     value => { if (run === generation) progress.value = value }, () => run !== generation)
   if (run !== generation) return
   await sync()
@@ -364,18 +388,27 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++ })
           <span>已排除 {{ batchPlan.send.length - selection.items.length }} · 跳过已推送 {{ batchPlan.skipped.length }} · 待核对 {{ batchPlan.pending.length }}</span>
           <label v-if="batchPlan.skipped.length || includeSent"><input v-model="includeSent" type="checkbox">包含已推送文件，重新下载</label>
         </div>
+        <div v-if="suggestions && plan.items.length" class="pp-smart-info">
+          <strong><Icon name="sparkle" :size="16"/>智能选片</strong>
+          <span title="排除非视频、疑似推广和小于 100 MB 的文件，再按同目录大小与分集、分段名称判断">{{ selection.bulk.length ? '按目录推荐 ' + selection.bulk.length + ' 个视频，可手动改选' : '没有可推送的推荐项，可手动勾选' }}</span>
+          <button class="pp-link" :aria-pressed="onlyPicked" @click="onlyPicked = !onlyPicked">{{ onlyPicked ? '显示全部' : '只看已选' }} ({{ onlyPicked ? plan.items.length : selection.items.length }})</button>
+        </div>
         <BatchFilter v-if="!plan.failed.length && batchPlan.send.length" :selection="selection"/>
         <p v-if="batchPlan.pending.length" class="pp-alert">待核对文件已暂缓。点击对应标签确认旧任务或允许重推。</p>
         <p v-if="plan.skipped" class="pp-note">筛选已排除 {{ plan.skipped }} 个文件</p>
         <div class="pp-scroll">
           <div v-for="f in plan.failed" :key="f.name" class="pp-row"><span class="pp-name">{{ f.name }}</span><span class="pp-danger">{{ f.reason }}</span></div>
-          <div v-for="f in plan.items" :key="f.id" class="pp-row" :class="{ 'pp-skipped': !selection.checked(f) }">
+          <div v-if="onlyPicked && !reviewRows.length" class="pp-empty">当前没有勾选文件<button class="pp-link" @click="onlyPicked = false">查看全部文件</button></div>
+          <div v-for="f in reviewRows" :key="f.id" class="pp-row" :class="{ 'pp-skipped': !selection.checked(f) }">
             <input type="checkbox" :aria-label="'本次推送 ' + f.name" :checked="selection.checked(f)"
               :disabled="!selection.enabled.has(f.id) || !!plan.failed.length" @change="selection.toggle(f, $event.target.checked)">
             <Icon :name="isVideo(f) ? 'video' : 'file'"/>
             <span class="pp-name" :title="[...f.path,f.name].join('/')">{{ [...f.path,f.name].join('/') }}</span>
             <span v-if="selection.available.has(f.id) && !selection.enabled.has(f.id)" class="pp-new">关键词排除</span>
-            <HistoryBadge v-else :info="status(f)" @inspect="inspect(f)"/><span class="pp-size">{{ size(f.size) }}</span></div>
+            <span v-else-if="suggestions && selection.available.has(f.id)" class="pp-reason" :class="{ 'pp-suggested': selection.checked(f) }">
+              {{ smartReason(f) }}
+            </span>
+            <HistoryBadge v-if="!selection.available.has(f.id) || (selection.enabled.has(f.id) && (!suggestions || status(f).state !== 'new'))" :info="status(f)" @inspect="inspect(f)"/><span class="pp-size">{{ size(f.size) }}</span></div>
           <div v-if="!plan.items.length && !plan.failed.length" class="pp-empty">没有可提交的文件，请返回调整选择或筛选条件。</div>
         </div>
       </div>
@@ -408,13 +441,17 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++ })
       <p v-if="notice" class="pp-note" role="status">{{ notice }}</p>
       <footer class="pp-foot">
         <div class="pp-summary">
-          <strong v-if="stage === 'pick'">已选 {{ selected.size }} 项 <span v-if="selected.size">· {{ estimateLabel }}</span></strong>
+          <strong v-if="stage === 'pick' && !selected.size && visible.length">智能选片范围 · 当前 {{ visible.length }} 项及子目录</strong>
+          <strong v-else-if="stage === 'pick'">已选 {{ selected.size }} 项 <span v-if="selected.size">· {{ estimateLabel }}</span></strong>
           <span class="pp-target" :title="config.path"><Icon name="drive" :size="15"/>{{ config.path || 'Aria2 默认目录' }}</span>
         </div>
-        <button v-if="stage === 'pick'" class="pp-primary" :disabled="!selected.size || !!missing" @click="prepare">下一步 <Icon name="next" :size="16"/></button>
+        <button v-if="stage === 'pick'" class="pp-smart" :disabled="loading || !!error || !!missing || !smartScope.length"
+          :title="(selected.size ? '扫描已选项目' : '扫描当前列表') + '（含子目录），按大小和名称预选视频，确认后才推送'"
+          @click="prepare(true)"><Icon name="sparkle" :size="17"/>智能选片</button>
+        <button v-if="stage === 'pick'" class="pp-primary" :disabled="!selected.size || !!missing" @click="prepare()">下一步 <Icon name="next" :size="16"/></button>
         <button v-else-if="stage === 'scan'" class="pp-secondary" @click="back">取消扫描</button>
         <template v-else-if="stage === 'review'">
-          <button v-if="plan.failed.length" class="pp-primary" @click="prepare">重新扫描</button>
+          <button v-if="plan.failed.length" class="pp-primary" @click="prepare(smart)">重新扫描</button>
           <button v-else-if="!batchPlan.send.length" class="pp-secondary" @click="back">返回选择</button>
           <button v-else-if="!selection.items.length" class="pp-primary" disabled>未选择文件</button>
           <button v-else-if="!config.host" class="pp-primary" @click="settings = true">配置 Aria2</button>

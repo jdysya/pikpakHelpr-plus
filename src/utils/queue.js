@@ -1,5 +1,5 @@
 export const isFolder = item => item.kind === 'drive#folder'
-export const isVideo = item => item.file_category === 'VIDEO' || /\.(mp4|mkv|mov|avi|m4v|webm|ts|wmv|flv)$/i.test(item.name)
+export const isVideo = item => item.file_category === 'VIDEO' || /\.(mp4|mkv|mov|avi|m4v|webm|ts|wmv|flv|m2ts|mpg|mpeg|rmvb|vob|3gp|mts)$/i.test(item.name)
 export function matches(item, filter) {
   if (isFolder(item)) return true
   return (!filter.video || isVideo(item)) && (!filter.min || Number(item.size) >= filter.min * 1048576)
@@ -49,7 +49,7 @@ export async function scanSelection(rows, list, filter, onProgress, cancelled) {
     } else if (row.kind !== 'drive#file') {
       failed.push({ name: row.name, reason: '无法识别项目类型' })
     } else {
-      const item = { id: row.id, name: row.name, size: row.size, path, parents, parent_id: row.parent_id }
+      const item = { id: row.id, name: row.name, size: row.size, file_category: row.file_category, path, parents, parent_id: row.parent_id }
       if (!allFiles.has(row.id)) allFiles.set(row.id, item)
       if (!matches(row, filter)) skipped.add(row.id)
       else if (!files.has(row.id)) files.set(row.id, item)

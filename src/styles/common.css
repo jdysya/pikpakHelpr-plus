@@ -217,3 +217,22 @@ dialog.pp-helper {
   .pp-helper .pp-batch-filter label { margin-right:auto; }
   .pp-helper .pp-word-filter { order:-1; flex-basis:100%; }
 }
+
+.pp-helper .pp-smart {
+  height:40px; padding:0 14px; border:1px solid #bfd4ff; border-radius:9px;
+  color:#1555c9; background:#eff5ff; font-weight:600;
+}
+.pp-helper .pp-smart:not(:disabled):hover { background:#dfebff; }
+.pp-helper .pp-smart-info {
+  display:flex; align-items:center; gap:10px; padding:9px 24px;
+  font-size:13px; color:#415778; background:#eff5ff;
+}
+.pp-helper .pp-smart-info strong { display:flex; align-items:center; gap:5px; color:#1555c9; white-space:nowrap; }
+.pp-helper .pp-smart-info button { margin-left:auto; }
+.pp-helper .pp-reason { font-size:12px; color:var(--pp-muted); }
+.pp-helper .pp-reason.pp-suggested { padding:3px 7px; border-radius:6px; background:#e7f8ef; color:#137451; }
+@media(max-width:620px) {
+  .pp-helper .pp-smart-info { padding:7px 14px; gap:6px; flex-wrap:wrap; }
+  .pp-helper .pp-smart-info span { order:1; width:100%; }
+  .pp-helper .pp-smart { flex:1; padding:0 8px; }
+}

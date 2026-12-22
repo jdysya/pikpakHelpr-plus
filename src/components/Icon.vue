@@ -10,6 +10,7 @@ const shapes = {
   drive: 'M2 14l3-9h14l3 9v5H2zM2 14h20M18 16.5h.5',
   file: 'M6 2h8l5 5v15H5V2zM14 2v6h5M9 12h6M9 16h5',
   video: 'M3 5h18v14H3zM10 9l5 3-5 3z',
+  sparkle: 'M10 3Q10 12 2 13Q10 14 10 22Q11 14 19 13Q11 12 10 3ZM19 2v6m-3-3h6',
   check: 'M4 12l5 5L20 6',
   down: 'M6 9l6 6 6-6',
   cloud: 'M6 18a5 5 0 0 1-.5-10A7 7 0 0 1 19 10a4 4 0 0 1-1 8M12 11v10m-4-4 4 4 4-4',
