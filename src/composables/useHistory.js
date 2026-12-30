@@ -1,8 +1,9 @@
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
+import { reason } from '../utils/diagnostics.js'
 import { isFolder } from '../utils/queue.js'
 import { describe, folderStatus, historyScope, isSent, needsCheck, reconcile, recordFor, retryable } from '../utils/history.js'
 
-export function useHistory(source, service, config, stage, rows, chosen, trail) {
+export function useHistory(source, service, config, stage, rows, chosen, trail, diagnostics) {
   const { readHistory, saveHistory, canPersist } = service.storage
   const records = shallowRef(new Map())
   const tasks = shallowRef(new Map())
@@ -12,7 +13,12 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
   const scanned = shallowRef([])
   const syncing = ref(false)
   const warning = ref('')
-  const offline = ref(false)
+  const snapshot = shallowRef(null)
+  const matchFailed = ref(false)
+  const mode = computed(() => matchFailed.value ? 'local' : snapshot.value?.mode || 'idle')
+  const modeLabel = computed(() => ({ full: '同步正常', partial: '部分同步', local: '仅本地记录', idle: '尚未同步' })[mode.value])
+  const offline = computed(() => mode.value === 'local')
+  const pushed = computed(() => new Set([...records.value.values()].map(r => r.gid).filter(Boolean)))
   const syncTime = ref('')
   const owner = ref(source.scope)
   const key = computed(() => {
@@ -50,9 +56,21 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     if (!config.value.host) return
     reload()
     const files = [...known.value.values()].filter(item => !ignored.has(item.id))
-    const result = reconcile(files, records.value, tasks.value, config.value)
-    candidates.value = result.candidates
-    commit(result.changes)
+    try {
+      const incomplete = snapshot.value?.mode !== 'full'
+      const result = reconcile(files, records.value, tasks.value, config.value, incomplete)
+      // 不完整快照不能认领陌生任务，也不能解除上次已有的待核对保护。
+      if (incomplete) {
+        for (const [id, possible] of candidates.value) {
+          if (!ignored.has(id) && !result.candidates.has(id) && !isSent(records.value.get(id)?.status || 'new')) {
+            result.candidates.set(id, possible)
+          }
+        }
+      }
+      candidates.value = result.candidates
+      commit(result.changes)
+      matchFailed.value = false
+    } catch { matchFailed.value = true }
   }
 
   function sync() {
@@ -61,21 +79,33 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     const request = ++serial
     const stale = () => disposed || request !== serial
     syncing.value = true
-    pending = (async () => {
+    // 延后一轮开始，确保同步抛出的配置错误也能释放 pending。
+    pending = Promise.resolve().then(async () => {
+      if (stale()) return
       try {
         const incoming = await service.tasks(config.value, stale)
         if (stale()) return
-        tasks.value = incoming
-        offline.value = false
+        snapshot.value = incoming
+        tasks.value = incoming.tasks
         match()
         syncTime.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-      } catch {
-        if (!stale()) offline.value = true
+      } catch (e) {
+        if (!stale()) {
+          tasks.value = new Map()
+          snapshot.value = { mode: 'local', checks: {}, error: reason(e) }
+          reload()
+        }
       } finally {
         if (!stale()) { pending = null; syncing.value = false }
       }
-    })()
+    })
     return pending
+  }
+  // 锁内仍重读本地记录。避免对已超时的接口在扫描、提交时连续阻塞。
+  async function refresh() {
+    if (pending) await pending
+    else if (mode.value === 'full' || mode.value === 'idle') await sync()
+    else match()
   }
   watch([key, config], () => {
     serial++
@@ -84,7 +114,8 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     tasks.value = new Map()
     candidates.value = new Map()
     ignored.clear()
-    syncing.value = offline.value = false
+    snapshot.value = null
+    syncing.value = matchFailed.value = false
     warning.value = syncTime.value = ''
     reload()
     sync()
@@ -112,8 +143,13 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     for (const part of trail.value) next.delete(part.id)
     members.value = next
   })
+  let ticks = 0
   const interval = setInterval(() => {
-    if (!document.hidden && stage.value === 'pick' && !offline.value) sync()
+    if (document.hidden || diagnostics?.value || stage.value !== 'pick' || offline.value) return
+    if (mode.value === 'full' || ++ticks >= 3) {
+      ticks = 0
+      sync()
+    }
   }, 10000)
   onScopeDispose(() => { disposed = true; clearInterval(interval) })
 
@@ -184,6 +220,7 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     const record = recordFor(row, config.value, task?.gid || '', task?.status || 'accepted', 'manual', task?.path)
     commit(new Map([[row.id, record]]))
     ignored.delete(row.id)
+    candidates.value.delete(row.id)
     match()
   }
   function allow(row) {
@@ -208,5 +245,5 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     commit(new Map([[row.id, record]]))
     return gid
   }
-  return { status, category, remember, sync, syncing, syncTime, offline, storageNote, mark, allow, send, key }
+  return { status, category, remember, sync, refresh, syncing, syncTime, offline, snapshot, mode, modeLabel, pushed, matchFailed, storageNote, mark, allow, send, key }
 }

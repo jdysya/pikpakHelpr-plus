@@ -1,3 +1,4 @@
+import { queues, reason } from './diagnostics.js'
 import { safePart } from './queue.js'
 import { fileOptions } from './aria.js'
 
@@ -22,12 +23,14 @@ export function taskSummary(task, sources) {
   const path = norm(file?.path)
   let pikpak = false
   const identities = new Set()
+  const hosts = new Set()
   const links = new Set(file?.uris?.map(item => item.uri))
   for (const uri of links) {
     let url
     try { url = new URL(uri) } catch { continue }
-    if (!/^https?:$/.test(url.protocol) ||
-        !/(^|\.)mypikpak\.com$|^dl\.pikpak\.(site|io)$/.test(url.hostname)) continue
+    if (!/^https?:$/.test(url.protocol)) continue
+    hosts.add(url.hostname)
+    if (!/(^|\.)mypikpak\.com$|^dl\.pikpak\.(site|io)$/.test(url.hostname)) continue
     pikpak = true
     const user = url.searchParams.get('userid')
     const id = url.searchParams.get('fileid')
@@ -40,32 +43,45 @@ export function taskSummary(task, sources) {
   const source = identities.size === 1 ? [...identities][0] : undefined
   return {
     gid: task.gid, status: task.status, size: Number(task.totalLength || file?.length),
-    done: Number(task.completedLength), path, name: path.split('/').pop(), pikpak: pikpak && identities.size <= 1, source
+    done: Number(task.completedLength), path, name: path.split('/').pop(), pikpak: pikpak && identities.size <= 1, source, hosts: [...hosts]
   }
 }
 
-export async function readTasks(call, cancelled = () => false) {
+// 失败的分页不丢弃之前的有效项。队列之间独立，异常项不影响其它任务。
+export async function readTaskSnapshot(call, cancelled = () => false) {
   const sources = new Map()
   const keys = ['gid', 'status', 'totalLength', 'completedLength', 'files']
-  const read = async (method, args) => {
-    const response = await call('aria2.' + method, [...args, keys])
-    if (!Array.isArray(response?.result)) throw new Error('读取 Aria2 任务失败')
-    return response.result.map(task => taskSummary(task, sources))
-  }
-  async function pages(method) {
-    const out = []
-    const seen = new Set()
-    for (let offset = 0; !cancelled(); offset += 200) {
-      const page = await read(method, [offset, 200])
-      if (page.length && page.every(t => seen.has(t.gid))) throw new Error('任务分页重复')
-      page.forEach(t => seen.add(t.gid))
-      out.push(...page)
-      if (page.length < 200) return out
-    }
+  const checks = {}
+  async function read(method) {
+    const start = Date.now()
+    const out = new Map()
+    let skipped = 0, failure = ''
+    const paged = method !== 'tellActive'
+    try {
+      for (let offset = 0; !cancelled(); offset += 200) {
+        const response = await call('aria2.' + method, paged ? [offset, 200, keys] : [keys])
+        if (response?.error) throw response.error
+        if (!Array.isArray(response?.result)) throw new Error('响应格式异常')
+        const before = out.size
+        for (const row of response.result) {
+          if (typeof row?.gid !== 'string' || !row.gid ||
+              !['active','waiting','paused','complete','error','removed'].includes(row.status) ||
+              (row.files != null && !Array.isArray(row.files))) { skipped++; continue }
+          try { out.set(row.gid, taskSummary(row, sources)) } catch { skipped++ }
+        }
+        if (!paged || response.result.length < 200) break
+        if (out.size === before) throw new Error(skipped ? '响应格式异常' : '任务分页重复')
+      }
+    } catch (e) { failure = reason(e) }
+    const label = failure || (skipped ? '格式异常，跳过 ' + skipped + ' 项' : '正常')
+    checks[method] = { ok: !failure && !skipped, label, count: out.size, ms: Date.now() - start }
     return out
   }
-  const [active, waiting, stopped] = await Promise.all([read('tellActive', []), pages('tellWaiting'), pages('tellStopped')])
-  return new Map([...waiting, ...active, ...stopped].map(t => [t.gid, t]))
+  const [active, waiting, stopped] = await Promise.all(queues.map(read))
+  const tasks = new Map([...waiting, ...active, ...stopped])
+  const ok = queues.filter(k => checks[k].ok).length
+  const mode = ok === 3 ? 'full' : ok || tasks.size ? 'partial' : 'local'
+  return { tasks, mode, checks }
 }
 
 export function recordFor(row, config, gid, status, origin = 'push', path = '') {
@@ -89,7 +105,7 @@ export function describe(record, tasks, offline = false) {
 }
 
 // 优先匹配 GID。仅当来源、大小、完整落盘路径和双向唯一性都能核对时才自动认领旧任务。
-export function reconcile(rows, records, tasks, config) {
+export function reconcile(rows, records, tasks, config, partial = false) {
   const files = new Map(rows.map(r => [r.id, r]))
   const changes = new Map()
   const candidates = new Map()
@@ -104,7 +120,7 @@ export function reconcile(rows, records, tasks, config) {
     if (!rec.gid) continue
     const live = tasks.get(rec.gid)
     // 旧任务的自动推断可以被后来发现的同名文件推翻；真实回执和人工确认不可被覆盖。
-    if (rec.origin === 'sync' && live && !retryable(live.status)) propose(live, rec)
+    if (!partial && rec.origin === 'sync' && live && !retryable(live.status)) propose(live, rec)
     else claimed.set(rec.gid, rec.id)
     if (live && rec.status !== live.status) changes.set(rec.id, { ...rec, status: live.status })
   }
@@ -117,7 +133,7 @@ export function reconcile(rows, records, tasks, config) {
   const retries = new Map()
   for (const rec of records.values()) {
     const live = tasks.get(rec.gid)
-    if (rec.origin !== 'push' || !live?.source || !retryable(live.status) || !live.path) continue
+    if (partial || rec.origin !== 'push' || !live?.source || !retryable(live.status) || !live.path) continue
     const matches = (names.get(live.name) || []).filter(t =>
       !retryable(t.status) && t.source === live.source && t.path === live.path && sameSize(rec.size, t.size))
     if (matches.length !== 1) continue
@@ -152,6 +168,7 @@ export function reconcile(rows, records, tasks, config) {
         claimed.has(t.gid) ? '该任务已关联其他文件' : '多个文件或任务符合匹配条件'
     })))
     // 有原始来源的推送回执已做过全局核对。局部列表不能绕过多条回执间的冲突。
+    if (partial) continue
     if (original?.source && old.origin === 'push') continue
     const accepted = strict.filter(t => !retryable(t.status))
     const exact = accepted.length ? accepted : strict

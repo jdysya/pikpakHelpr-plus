@@ -9,7 +9,7 @@ import { collectPages } from '../utils/queue.js'
 async function request(url, { method = 'GET', data, headers = {}, action = '读取目录' } = {}) {
   const body = data ? JSON.stringify(data) : undefined
   if (body) headers = { 'Content-Type': 'application/json', ...headers }
-  const timeout = 30000
+  const timeout = /^(aria2\.(tell|getVersion)|system\.listMethods)/.test(data?.method) ? 6000 : 30000
   let status, response
   if (typeof GM_xmlhttpRequest === 'function') {
     const result = await new Promise((resolve, reject) => {

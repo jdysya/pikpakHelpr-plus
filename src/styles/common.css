@@ -236,3 +236,26 @@ dialog.pp-helper {
   .pp-helper .pp-smart-info span { order:1; width:100%; }
   .pp-helper .pp-smart { flex:1; padding:0 8px; }
 }
+
+.pp-helper .pp-diagnostics .pp-tools { justify-content:space-between; padding-block:12px }
+.pp-helper .pp-report { padding:0 24px 18px; overflow-wrap:anywhere }
+.pp-helper .pp-check,.pp-helper .pp-rule-help { display:flex; align-items:center; gap:12px; justify-content:space-between; padding-block:8px; font-size:13px }
+.pp-helper .pp-check { border-bottom:1px solid var(--pp-line) }
+.pp-helper .pp-check > :first-child { flex:1; min-width:0 }
+.pp-helper .pp-check > :not(:first-child) { text-align:right; width:26%; min-width:75px }
+.pp-helper .pp-report small,.pp-helper .pp-caption { display:block; color:var(--pp-muted); font-size:12px }
+.pp-helper .pp-caption { padding-block:8px }
+.pp-helper .pp-fault,.pp-helper .pp-fault small { color:#ad4312 }
+.pp-helper .pp-report textarea,.pp-helper .pp-report input { width:100%; padding:10px; font:13px/1.5 monospace; color:var(--pp-text); background:#f6f8fc; border:1px solid #dce3ee; border-radius:8px }
+.pp-helper .pp-report textarea { min-height:112px; resize:vertical }
+.pp-helper .pp-report input { width:145px }
+.pp-helper .pp-report summary { cursor:pointer; color:var(--pp-blue) }
+.pp-helper .pp-alert .pp-link { margin-left:10px }
+@media(max-width:620px) {
+  .pp-helper .pp-report { padding-inline:14px }
+  .pp-helper .pp-diagnostics .pp-tools { flex-wrap:nowrap }
+  .pp-helper .pp-diagnostics .pp-tabs { width:auto }
+  .pp-helper .pp-diagnostics .pp-tabs button { padding:0 8px }
+  .pp-helper .pp-diagnostics .pp-check { gap:6px; font-size:12px }
+  .pp-helper .pp-bar .pp-brand { display:none }
+}

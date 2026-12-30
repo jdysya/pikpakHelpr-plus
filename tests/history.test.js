@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { describe, folderStatus, historyScope, readTasks, reconcile, recordFor, splitPlan, taskSummary } from '../src/utils/history.js'
+import { describe, folderStatus, historyScope, readTaskSnapshot, reconcile, recordFor, splitPlan, taskSummary } from '../src/utils/history.js'
 import { scanSelection } from '../src/utils/queue.js'
+const readTasks = async call => (await readTaskSnapshot(call)).tasks
 const file = (id, name = id + '.mp4') => ({ kind:'drive#file', id, name, size: 100, parent_id:'p' })
 const folder = id => ({ kind:'drive#folder', id, name:id })
 const conf = { host:'http://localhost:6800/jsonrpc', path:'/movies', token:'secret', params:'' }
@@ -74,7 +75,7 @@ test('Aria2 同步读取活动、等待和分页历史，响应不完整时不�
   })
   assert.equal(calls.length,4)
   assert.equal(result.size,203)
-  await assert.rejects(readTasks(async()=>({error:{}})),/失败/)
+  assert.equal((await readTaskSnapshot(async()=>({error:{}}))).mode,'local')
 })
 
 test('跨目录发现同名冲突后撤销推断，单独重开仍需核对，真实回执不被改写', () => {

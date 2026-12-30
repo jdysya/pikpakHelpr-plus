@@ -25,7 +25,9 @@ function setup(t) {
   async function mount(src = source) {
     const scope = effectScope()
     t.after(()=>scope.stop())
-    const api = scope.run(()=>useHistory(src,service,ref(config),ref('pick'),shallowRef([folder]),ref([]),ref([{id:'root'}])))
+    const adapter = { ...service, send: (...args) => service.send(...args),
+      tasks: async () => ({ mode: 'full', tasks: await service.tasks() }) }
+    const api = scope.run(()=>useHistory(src,adapter,ref(config),ref('pick'),shallowRef([folder]),ref([]),ref([{id:'root'}])))
     await api.sync()
     return { ...api, close:()=>scope.stop() }
   }

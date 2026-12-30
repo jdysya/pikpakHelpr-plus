@@ -10,11 +10,18 @@ import { useBatchSelection } from '../composables/useBatchSelection.js'
 import BatchFilter from './BatchFilter.vue'
 import HistoryBadge from './HistoryBadge.vue'
 import Icon from './Icon.vue'
+import Diagnostics from './Diagnostics.vue'
+import { exampleRules } from '../utils/routes.js'
 import AriaConfigDialog from './AriaConfigDialog.vue'
 
 const props = defineProps({ source: Object, service: Object })
 const emit = defineEmits(['close'])
-const { source, service } = props
+const { service } = props
+service.reset()
+const source = { ...props.source, list: (...args) => service.observe('list', () => props.source.list(...args)) }
+const diagnostics = ref(false)
+const diagnosing = ref(false)
+const rules = ref(exampleRules)
 const tab = ref('all')
 const includeSent = ref(false)
 const inspected = ref(null)
@@ -25,8 +32,8 @@ const list = ref()
 const stage = ref('pick')
 const settings = ref(false)
 const config = ref(service.config())
-const { status, category, remember, sync, syncing, syncTime, offline, storageNote, mark, allow, send, key } =
-  useHistory(source, service, config, stage, rows, chosen, trail)
+const { status, category, remember, sync, refresh, syncing, syncTime, offline, mode, modeLabel, snapshot, pushed, matchFailed, storageNote, mark, allow, send, key } =
+  useHistory(source, service, config, stage, rows, chosen, trail, diagnostics)
 const counters = computed(() => {
   const counts = { all: filtered.value.length, new: 0, failed: 0, partial: 0, sent: 0, check: 0, folder: 0 }
   for (const row of filtered.value) counts[category(row)]++
@@ -118,11 +125,37 @@ async function check() {
   try {
     await service.check(config.value)
     if (id === checkId) connection.value = '已连接'
+    return id === checkId
   } catch {
     if (id === checkId) connection.value = '连接失败'
   }
 }
+const probeFile = computed(() => {
+  if (stage.value === 'review') return selection.items[0]
+  if (stage.value === 'result') return retrySelection.items[0]
+  return chosen.value.find(f => !isFolder(f) && !f.missing)
+})
+async function diagnose() {
+  if (diagnosing.value || !config.value.host) return
+  diagnosing.value = true
+  try { await Promise.allSettled([check(), sync(), service.capabilities(config.value)]) }
+  finally { diagnosing.value = false }
+}
+function openDiagnostics() {
+  diagnostics.value = true
+  diagnose()
+}
+async function probePikPak() {
+  if (diagnosing.value || source.route !== location.pathname) return
+  diagnosing.value = true
+  const file = probeFile.value
+  try {
+    await Promise.allSettled([source.list(trail.value.at(-1).id, () => !diagnostics.value),
+      ...(file ? [service.checkLink(file.id)] : [])])
+  } finally { diagnosing.value = false }
+}
 function saved(value) {
+  service.reset()
   if (stage.value !== 'pick') back()
   selection.reset()
   retrySelection.reset()
@@ -134,6 +167,7 @@ function saved(value) {
 }
 function dismiss() {
   if (checking.value) { stoppingCheck.value = true; return }
+  if (diagnostics.value) { diagnostics.value = false; return }
   if (inspected.value) { inspected.value = null; return }
   if (settings.value) { settings.value = false; return }
   if (stage.value === 'sending') { notice.value = '正在等待 Aria2 回执，请稍候'; return }
@@ -183,7 +217,7 @@ async function prepare(useSmart = false) {
   const next = await scanSelection(scope, source.list, { ...filter },
     value => { if (run === generation) progress.value = value }, () => run !== generation)
   if (run !== generation) return
-  await sync()
+  await refresh()
   if (run !== generation) return
   remember(next)
   includeSent.value = false
@@ -220,13 +254,16 @@ async function submit(retry = false) {
 }
 async function sendBatch(batch, destination, prev, retry) {
   const before = key.value
-  await sync()
-  const refreshed = splitPlan(batch, status, !retry && includeSent.value).send
-  if (offline.value) {
+  await refresh()
+  // 没有任何读取成功时单独验证连接。认证或地址失败不能当成仅缺少历史。
+  const localOnly = offline.value
+  if (localOnly && !(await check())) {
     stage.value = retry ? 'result' : 'review'
-    notice.value = '同步失败，尚未提交。请先重新同步 Aria2。'
+    notice.value = '连接失败，尚未提交。请核对 RPC 地址、密钥和油猴授权。'
     return
   }
+  if (localOnly) await refresh()
+  const refreshed = splitPlan(batch, status, !retry && includeSent.value).send
   if (before !== key.value || refreshed.length !== batch.length || (source.route && source.route !== location.pathname)) {
     stage.value = retry ? 'result' : 'review'
     notice.value = '任务或页面已变化，尚未发送。请重新确认清单。'
@@ -259,7 +296,7 @@ function rowSize(row) {
 }
 watch([view, () => trail.value.at(-1)?.id], () => { tab.value = 'all'; notice.value = '' })
 watch([view, tab, query, sort, () => trail.value.length], () => { if (list.value) list.value.scrollTop = 0 })
-watch([stage, settings, inspected], async () => {
+watch([stage, settings, inspected, diagnostics], async () => {
   await nextTick()
   modal.value?.querySelector('h2')?.focus()
 })
@@ -272,7 +309,11 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++ })
 
 <template>
   <dialog ref="modal" class="pp-helper" aria-label="PikPak 推送助手" @cancel.prevent="dismiss" @click.stop @mousedown.stop @keydown.stop>
-    <AriaConfigDialog v-if="settings" :config="config" :service="service" @save="saved" @back="settings = false"/>
+    <Diagnostics v-if="diagnostics" v-model:rules="rules" :route="source.route" :config="config" :events="service.events"
+      :snapshot="snapshot" :mode-label="modeLabel" :match-failed="matchFailed" :storage-note="storageNote"
+      :pushed="pushed" :busy="diagnosing || syncing" :can-check-link="!!probeFile"
+      @back="diagnostics = false" @refresh="diagnose" @probe="probePikPak"/>
+    <AriaConfigDialog v-else-if="settings" :config="config" :service="service" @save="saved" @back="settings = false"/>
     <section v-else-if="inspected" class="pp-body">
       <div class="pp-bar">
         <button class="pp-icon" aria-label="返回清单" @click="inspected = null"><Icon name="back"/></button>
@@ -304,11 +345,16 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++ })
         <button class="pp-state" :class="{ ready: connection === '已连接' }" :disabled="checking || stage === 'sending'" title="重新测试连接" @click="check">
           <i/>{{ connection }}
         </button>
+        <button class="pp-link" :disabled="checking || stage === 'sending' || stage === 'scan'" title="接口诊断与代理测试" @click="openDiagnostics">诊断</button>
         <button class="pp-icon" aria-label="Aria2 设置" title="Aria2 设置" :disabled="checking || stage === 'sending' || stage === 'scan'" @click="settings = true"><Icon name="settings" /></button>
         <button class="pp-icon" aria-label="关闭" title="关闭" :disabled="checking || stage === 'sending'" @click="dismiss"><Icon name="close" :size="21"/></button>
       </header>
       <p v-if="storageNote" class="pp-alert">{{ storageNote }}</p>
-      <p v-if="offline && config.host" class="pp-alert">无法同步 Aria2，当前显示本地记录。<button class="pp-link" @click="sync">重试同步</button></p>
+      <p v-if="['partial','local'].includes(mode) && config.host" role="status" class="pp-alert">
+        {{ modeLabel }}{{ syncTime ? ' · ' + syncTime : '' }} · {{ connection === '连接失败' && offline ? '请检查 RPC 配置' : '任务可能重复，请核对后推送' }}
+        <button class="pp-link" :disabled="diagnosing || syncing || checking || stage==='sending'" @click="diagnose">{{ diagnosing || syncing ? '同步中…' : '重试同步' }}</button>
+        <button class="pp-link" :disabled="checking || stage==='sending' || stage==='scan'" @click="openDiagnostics">查看详情</button>
+      </p>
       <template v-if="stage === 'pick'">
         <div class="pp-tools">
           <div class="pp-tabs">
@@ -341,7 +387,7 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++ })
           <template v-for="(label, id) in groups" :key="id">
             <button v-if="!['folder','failed','partial'].includes(id) || counters[id] || tab === id" :aria-pressed="tab === id" @click="tab = id">{{ label }} {{ counters[id] }}</button>
           </template>
-          <button class="pp-sync" :disabled="syncing || !config.host" :title="syncTime ? '上次同步 ' + syncTime : '同步任务和历史记录'" @click="sync"><Icon name="refresh" :size="14"/>{{ syncing ? '同步中' : '同步 Aria2' }}</button>
+          <button class="pp-sync" :disabled="syncing || diagnosing || !config.host" :title="syncTime ? '上次同步 ' + syncTime : '同步任务和历史记录'" @click="sync"><Icon name="refresh" :size="14"/>{{ syncing ? '同步中' : '同步 Aria2' }}</button>
         </nav>
         <div class="pp-options">
           <label v-if="view === 'directory'"><input type="checkbox" :checked="all" :indeterminate="checked > 0 && !all" :disabled="!visible.length" @change="toggleAll">

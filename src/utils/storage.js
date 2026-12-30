@@ -4,7 +4,14 @@ const CONFIG_KEY = 'pikpakHelper.aria2'
 
 export function getAriaConfig() {
   const config = typeof GM_getValue === 'function' && GM_getValue(CONFIG_KEY, null)
-  if (config && typeof config.host === 'string') return config
+  if (config && typeof config.host === 'string' && config.host.trim()) {
+    let conflict = false
+    try {
+      const old = localStorage.getItem('ariaHost')
+      conflict = !!old && (old !== config.host || (localStorage.getItem('ariaToken') || '') !== config.token)
+    } catch { /* 站点存储不可用时仍可用独立配置 */ }
+    return { host: config.host, path: config.path ?? '', params: config.params ?? '', token: config.token ?? '', conflict }
+  }
   const host = localStorage.getItem('ariaHost') || ''
   return {
     host, legacy: !!host,
@@ -42,7 +49,7 @@ export function readHistory(key) {
   if (!key) return new Map()
   const rows = canPersist ? GM_getValue(key, []) : sessionHistory.get(key) || []
   if (!Array.isArray(rows)) throw new Error('记录格式错误')
-  return new Map(rows.filter(r => r?.id).map(r => [r.id, r]))
+  return new Map(rows.filter(r => r?.id).map(r => [r.id, Array.isArray(r.parents) ? r : { ...r, parents: [] }]))
 }
 export function saveHistory(key, records) {
   if (!key) return
